@@ -14,6 +14,7 @@ const AdminTimelineSearchPage: React.FC<AdminTimelineSearchPageProps> = ({ onVie
     const [results, setResults] = useState<any[]>([]);
     const [loading, setLoading] = useState(false);
     const [hasSearched, setHasSearched] = useState(false);
+    const [searchError, setSearchError] = useState<string | null>(null);
 
     const handleSearch = async (e?: React.FormEvent) => {
         if (e) e.preventDefault();
@@ -21,11 +22,13 @@ const AdminTimelineSearchPage: React.FC<AdminTimelineSearchPageProps> = ({ onVie
 
         setLoading(true);
         setHasSearched(true);
+        setSearchError(null);
         try {
             const data = await searchAllEmployees(searchTerm, allowedSiteIds);
             setResults(data);
-        } catch (error) {
+        } catch (error: any) {
             console.error("Search failed:", error);
+            setSearchError(error?.message || "Failed to execute search. Please retry.");
             setResults([]);
         } finally {
             setLoading(false);
@@ -53,16 +56,22 @@ const AdminTimelineSearchPage: React.FC<AdminTimelineSearchPageProps> = ({ onVie
                     </div>
                     <div className="mt-1">
                         <Button
-                            text={loading ? 'Searching...' : 'Search'}
-                            onClick={() => handleSearch()}
+                            type="submit"
                             variant="primary"
                             disabled={loading || !searchTerm.trim()}
-                        />
+                        >
+                            {loading ? 'Searching...' : 'Search'}
+                        </Button>
                     </div>
                 </form>
                 <p className="text-xs text-gray-500 mt-2 ml-1">
                     Search across Active Employees, Relieved Staff, and Pending Submissions.
                 </p>
+                {searchError && (
+                    <div className="mt-3 p-3 bg-red-50 border border-red-200 rounded-md text-xs text-red-700 font-medium">
+                        {searchError}
+                    </div>
+                )}
             </div>
 
             {loading && (
@@ -113,15 +122,16 @@ const AdminTimelineSearchPage: React.FC<AdminTimelineSearchPageProps> = ({ onVie
                                     </div>
                                 </div>
                                 <Button
-                                    text="View Timeline"
                                     onClick={(e) => {
                                         e.stopPropagation();
                                         onViewTimeline(result.employeeId || result.id);
                                     }}
                                     variant="secondary"
-                                    icon={<Clock size={16} />}
-                                    className="sm:opacity-90 hover:opacity-100 transition-opacity shadow-sm"
-                                />
+                                    className="inline-flex items-center sm:opacity-90 hover:opacity-100 transition-opacity shadow-sm"
+                                >
+                                    <Clock size={16} className="mr-1.5" />
+                                    View Timeline
+                                </Button>
                             </li>
                         ))}
                     </ul>

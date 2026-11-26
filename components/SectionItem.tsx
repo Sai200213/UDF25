@@ -19,7 +19,7 @@ interface SectionItemProps {
   onUpdateField: (sectionId: string, fieldId: string, updates: Partial<Omit<FormField, 'id' | 'order'>>) => void;
   onDeleteField: (sectionId: string, fieldId: string) => void;
   onToggleFieldStatus: (sectionId: string, fieldId: string) => void;
-  onReorderFields: (sectionId: string, sourceIndex: number, destinationIndex: number) => void;
+  onReorderFields: (sectionId: string, sourceIndex: number, destinationIndex: number, movedFieldId?: string) => void;
   isFirst: boolean;
   isLast: boolean;
   availableFields: FormField[];
@@ -85,14 +85,14 @@ const SectionItem: React.FC<SectionItemProps> = ({
     }
   };
 
-  const sortedFields = [...section.fields].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+  const sortedFields = [...section.fields].sort((a, b) => (a.order ?? Number.MAX_SAFE_INTEGER) - (b.order ?? Number.MAX_SAFE_INTEGER));
 
   const moveField = (fieldId: string, direction: 'up' | 'down') => {
     const currentIndex = sortedFields.findIndex(f => f.id === fieldId);
     if (currentIndex === -1) return;
     const newIndex = direction === 'up' ? currentIndex - 1 : currentIndex + 1;
     if (newIndex < 0 || newIndex >= sortedFields.length) return;
-    onReorderFields(section.id, currentIndex, newIndex);
+    onReorderFields(section.id, currentIndex, newIndex, fieldId);
   };
 
 

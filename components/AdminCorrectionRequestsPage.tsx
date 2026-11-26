@@ -131,6 +131,7 @@ const AdminCorrectionRequestsPage: React.FC<AdminCorrectionRequestsPageProps> = 
     }
     try {
       await deleteCorrectionRequest(req.id, req.targetType, req.targetId);
+      setRequests(prev => prev.filter(r => r.id !== req.id));
       onNotify("Correction request deleted successfully.", "success");
       if (logAction) {
         logAction('DELETE', 'SUBMISSION', `Deleted correction request ${req.id} for ${req.applicantName} (${req.targetId})`);
@@ -151,11 +152,11 @@ const AdminCorrectionRequestsPage: React.FC<AdminCorrectionRequestsPageProps> = 
   const filteredRequests = useMemo(() => {
     const now = new Date();
     return requests.filter(req => {
-      // Site scoping for site-restricted staff
+      // Fail-closed site scoping for site-restricted staff (UDF-AUD-477)
       if (!hasGlobalScope) {
         if (!allowedSiteIds || allowedSiteIds.length === 0) return false;
-        const reqSiteId = (req as any).siteId || (req as any).currentSiteId;
-        if (reqSiteId && !allowedSiteIds.includes(reqSiteId)) return false;
+        const reqSiteId = (req as any).siteId || (req as any).currentSiteId || '';
+        if (!reqSiteId || !allowedSiteIds.includes(reqSiteId)) return false;
       }
 
       const isExpired = req.status === 'expired' || new Date(req.expiresAt) < now;

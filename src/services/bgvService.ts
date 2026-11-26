@@ -64,8 +64,10 @@ export const extractCustomFieldsFromEmployee = (
 
   const allData = {
     ...(emp.formData || {}),
+    ...(emp.data || {}),
     ...(emp.profileData || {}),
     ...(emp.profileData?.personalDetails || {}),
+    ...(emp.data?.personalDetails || {}),
     ...(emp.profileData?.bankDetails || {}),
     ...(emp.profileData?.documents || {})
   };
@@ -148,17 +150,21 @@ export const syncBgvCandidates = async (
   let employeesList: any[] = passedEmployees || [];
   if (employeesList.length === 0) {
     try {
-      const q = query(collection(db, 'employees'), where('isActive', '==', true));
-      const snap = await getDocs(q);
-      employeesList = snap.docs.map(d => ({ id: d.id, ...d.data() }));
+      // Query both active and relieved/inactive employees so existing BGV records get relieved-status updates (UDF-AUD-281, UDF-AUD-455)
+      const qActive = query(collection(db, 'employees'), where('isActive', '==', true), limit(1000));
+      const qRelieved = query(collection(db, 'employees'), where('isRelieved', '==', true), limit(1000));
+      const [activeSnap, relievedSnap] = await Promise.all([
+        getDocs(qActive),
+        getDocs(qRelieved).catch(() => ({ docs: [] } as any))
+      ]);
+      const seenEmp = new Map<string, any>();
+      activeSnap.docs.forEach((d: any) => seenEmp.set(d.id, { id: d.id, ...d.data() }));
+      relievedSnap.docs.forEach((d: any) => {
+        if (!seenEmp.has(d.id)) seenEmp.set(d.id, { id: d.id, ...d.data() });
+      });
+      employeesList = Array.from(seenEmp.values());
     } catch (err) {
-      log.error('Failed to fetch active employees for BGV sync:', err);
-      try {
-        const snap = await getDocs(collection(db, 'employees'));
-        employeesList = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-      } catch (fallbackErr) {
-        log.error('Fallback employee fetch also failed:', fallbackErr);
-      }
+      log.error('Failed to fetch employees for BGV sync:', err);
     }
   }
 
@@ -188,24 +194,27 @@ export const syncBgvCandidates = async (
     // Extract dynamic custom fields configured by SuperAdmin
     const customFields = extractCustomFieldsFromEmployee(emp, extractedFieldIds, formSections);
 
-    // Extract details from profileData / formData
-    const profile = (emp as any).profileData || (emp as any).formData || {};
-    const personal = profile.personalDetails || {};
+    // Extract details across formData, data, and profileData plus Form Builder UUIDs (UDF-AUD-163)
+    const rawFormData = (emp as any).formData || {};
+    const rawData = (emp as any).data || {};
+    const rawProfile = (emp as any).profileData || {};
+    const flatAll = { ...rawFormData, ...rawData, ...rawProfile };
+    const personal = rawProfile.personalDetails || rawData.personalDetails || rawFormData.personalDetails || {};
 
-    const fullName = (emp as any).name || (emp as any).applicantName || personal.fullName || 'Employee';
-    const phone = (emp as any).phone || (emp as any).phoneNumber || personal.phoneNumber || personal.mobileNumber || '';
-    const aadhaar = (emp as any).aadhaarNumber || personal.aadhaarNumber || personal.aadhar || '';
-    let dob = (emp as any).dateOfBirth || (emp as any).dob || personal.dob || personal.dateOfBirth || '';
-    let fatherName = personal.fatherName || (emp as any).fatherName || '';
-    const address = personal.permanentAddress || (emp as any).address || '';
+    const fullName = (emp as any).name || (emp as any).applicantName || flatAll['7debf274-baee-4bac-a137-4b4b46719874'] || personal.fullName || 'Employee';
+    const phone = (emp as any).phone || (emp as any).phoneNumber || personal.phoneNumber || personal.mobileNumber || flatAll.phoneNumber || flatAll.phone || '';
+    const aadhaar = (emp as any).aadhaarNumber || personal.aadhaarNumber || personal.aadhar || flatAll.aadhaarNumber || '';
+    let dob = (emp as any).dateOfBirth || (emp as any).dob || personal.dob || personal.dateOfBirth || flatAll.dob || '';
+    let fatherName = personal.fatherName || (emp as any).fatherName || flatAll.fatherName || '';
+    const address = personal.permanentAddress || (emp as any).address || flatAll.permanentAddress || '';
 
     // Photos and Aadhaar files
     let photo = (emp as any).profilePhotoURL || (emp as any).photoUrl || personal.profilePhotoURL || '';
     let aadhaarDoc = (emp as any).aadhaarDocPath || (emp as any).aadhaarUrl || personal.aadhaarDoc || '';
 
-    // Scan dynamic formData if still missing
+    // Scan combined formData / data / profileData if still missing
     if (!photo || !aadhaarDoc) {
-      const dataEntries = Object.entries(emp.formData || emp.profileData || {});
+      const dataEntries = Object.entries(flatAll);
       for (const [key, val] of dataEntries) {
         if (typeof val === 'string' && val.length > 5) {
           const valLower = val.toLowerCase();
@@ -257,13 +266,14 @@ export const syncBgvCandidates = async (
       }
     }
 
-    // Find matching site
+    // Find matching BGV-mandated site — never fall back to an unrelated bgvSites[0] (UDF-AUD-163)
     const matchedSite = bgvSites.find(s => 
       s.id === (emp as any).currentSiteId ||
       s.id === (emp as any).siteId ||
       s.name.trim().toLowerCase() === String((emp as any).unit || (emp as any).siteName || (emp as any).currentSiteName || '').trim().toLowerCase() ||
       ((emp as any).assignedSiteIds || []).includes(s.id)
-    ) || bgvSites[0];
+    );
+    if (!matchedSite) continue;
 
     if (!existingMap.has(docId) && !existingMap.has(badgeId)) {
       const recordId = `BGV-${badgeId || docId}`;
@@ -392,39 +402,23 @@ export const staffApproveBgv = async (
   approvalNotes?: string,
   employeeId?: string
 ) => {
-  // 1. Server-enforced approval and atomic employee sync
-  try {
-    const completeFn = httpsCallable<{
-      recordId: string;
-      employeeId?: string;
-      action: 'APPROVE' | 'REJECT';
-      notes?: string;
-    }, { success: boolean }>(functions, 'completeBgvReviewServer');
-    const res = await completeFn({
-      recordId,
-      employeeId,
-      action: 'APPROVE',
-      notes: (approvalNotes || '').trim()
-    });
-    if (res.data?.success) {
-      log.log(`[BGV] Server approved BGV for ${recordId}`);
-      return;
-    }
-  } catch (serverErr) {
-    log.warn('[BGV] Server completeBgvReviewServer failed, checking direct fallback:', serverErr);
+  // Server-enforced approval and atomic employee sync (UDF-AUD-163)
+  const completeFn = httpsCallable<{
+    recordId: string;
+    employeeId?: string;
+    action: 'APPROVE' | 'REJECT';
+    notes?: string;
+  }, { success: boolean }>(functions, 'completeBgvReviewServer');
+  const res = await completeFn({
+    recordId,
+    employeeId,
+    action: 'APPROVE',
+    notes: (approvalNotes || '').trim()
+  });
+  if (!res.data?.success) {
+    throw new Error('Server BGV approval did not succeed.');
   }
-
-  // 2. Fallback to direct Firestore update
-  const refDoc = doc(db, BGV_COLLECTION, recordId);
-  const updates: Partial<BgvRecord> = {
-    status: BgvStatus.COMPLETED,
-    approvedBy: staffName,
-    approvedDate: new Date().toISOString(),
-    notes: (approvalNotes || '').trim(),
-    updatedAt: new Date().toISOString()
-  };
-  await updateDoc(refDoc, updates);
-  await logSystemAction('APPROVAL', 'BGV', `Staff ${staffName} approved BGV verification for ${recordId}`);
+  log.log(`[BGV] Server approved BGV for ${recordId}`);
 };
 
 /**
@@ -442,55 +436,33 @@ export const staffDirectCompleteBgv = async (
   const cleanName = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
   const storagePath = await uploadFile(file, `employees/${employeeId}/bgv`, `${Date.now()}_${cleanName}`);
 
-  // 1. Server-enforced approval and atomic employee sync
-  try {
-    const completeFn = httpsCallable<{
-      recordId: string;
-      employeeId?: string;
-      action: 'APPROVE' | 'REJECT';
-      notes?: string;
-      bgvDocumentUrl?: string;
-      bgvDocumentPath?: string;
-      bgvDocumentName?: string;
-      vendorName?: string;
-      vendorCaseId?: string;
-    }, { success: boolean }>(functions, 'completeBgvReviewServer');
-    const res = await completeFn({
-      recordId,
-      employeeId,
-      action: 'APPROVE',
-      notes: (notes || '').trim(),
-      bgvDocumentUrl: storagePath,
-      bgvDocumentPath: storagePath,
-      bgvDocumentName: file.name,
-      vendorName: vendorName ? vendorName.trim() : undefined,
-      vendorCaseId: vendorCaseId ? vendorCaseId.trim() : undefined
-    });
-    if (res.data?.success) {
-      log.log(`[BGV] Server direct-completed BGV for ${employeeId} (${recordId})`);
-      return;
-    }
-  } catch (serverErr) {
-    log.warn('[BGV] Server completeBgvReviewServer failed for direct upload, falling back to direct write:', serverErr);
-  }
-
-  // 2. Fallback to direct Firestore update
-  const refDoc = doc(db, BGV_COLLECTION, recordId);
-  const updates: Partial<BgvRecord> = {
-    status: BgvStatus.COMPLETED,
+  // Server-enforced approval and atomic employee sync (UDF-AUD-163)
+  const completeFn = httpsCallable<{
+    recordId: string;
+    employeeId?: string;
+    action: 'APPROVE' | 'REJECT';
+    notes?: string;
+    bgvDocumentUrl?: string;
+    bgvDocumentPath?: string;
+    bgvDocumentName?: string;
+    vendorName?: string;
+    vendorCaseId?: string;
+  }, { success: boolean }>(functions, 'completeBgvReviewServer');
+  const res = await completeFn({
+    recordId,
+    employeeId,
+    action: 'APPROVE',
+    notes: (notes || '').trim(),
     bgvDocumentUrl: storagePath,
     bgvDocumentPath: storagePath,
     bgvDocumentName: file.name,
     vendorName: vendorName ? vendorName.trim() : undefined,
-    vendorCaseId: vendorCaseId ? vendorCaseId.trim() : undefined,
-    approvedBy: staffName,
-    approvedDate: new Date().toISOString(),
-    sentToVendorDate: new Date().toISOString(),
-    notes: (notes || '').trim(),
-    updatedAt: new Date().toISOString()
-  };
-  await updateDoc(refDoc, updates);
-  await logSystemAction('APPROVAL', 'BGV', `Staff ${staffName} uploaded report and verified BGV for ${employeeId} (${recordId})`);
+    vendorCaseId: vendorCaseId ? vendorCaseId.trim() : undefined
+  });
+  if (!res.data?.success) {
+    throw new Error('Server BGV direct completion did not succeed.');
+  }
+  log.log(`[BGV] Server direct-completed BGV for ${employeeId} (${recordId})`);
 };
 
 /**
@@ -502,38 +474,23 @@ export const staffRejectBgv = async (
   rejectionReason: string,
   employeeId?: string
 ) => {
-  // 1. Server-enforced rejection and atomic employee sync
-  try {
-    const completeFn = httpsCallable<{
-      recordId: string;
-      employeeId?: string;
-      action: 'APPROVE' | 'REJECT';
-      notes?: string;
-      rejectionReason?: string;
-    }, { success: boolean }>(functions, 'completeBgvReviewServer');
-    const res = await completeFn({
-      recordId,
-      employeeId,
-      action: 'REJECT',
-      notes: rejectionReason.trim(),
-      rejectionReason: rejectionReason.trim()
-    });
-    if (res.data?.success) {
-      log.log(`[BGV] Server rejected/flagged BGV for ${recordId}`);
-      return;
-    }
-  } catch (serverErr) {
-    log.warn('[BGV] Server completeBgvReviewServer failed for rejection, falling back to direct write:', serverErr);
+  // Server-enforced rejection and atomic employee sync (UDF-AUD-163)
+  const completeFn = httpsCallable<{
+    recordId: string;
+    employeeId?: string;
+    action: 'APPROVE' | 'REJECT';
+    notes?: string;
+    rejectionReason?: string;
+  }, { success: boolean }>(functions, 'completeBgvReviewServer');
+  const res = await completeFn({
+    recordId,
+    employeeId,
+    action: 'REJECT',
+    notes: rejectionReason.trim(),
+    rejectionReason: rejectionReason.trim()
+  });
+  if (!res.data?.success) {
+    throw new Error('Server BGV rejection did not succeed.');
   }
-
-  // 2. Fallback to direct Firestore update
-  const refDoc = doc(db, BGV_COLLECTION, recordId);
-  const updates: Partial<BgvRecord> = {
-    status: BgvStatus.FAILED,
-    rejectionReason: rejectionReason.trim(),
-    notes: `Adverse / Rejected by ${staffName}: ${rejectionReason.trim()}`,
-    updatedAt: new Date().toISOString()
-  };
-  await updateDoc(refDoc, updates);
-  await logSystemAction('REJECTION', 'BGV', `Staff ${staffName} flagged adverse findings/rejected BGV ${recordId}: ${rejectionReason.trim()}`);
+  log.log(`[BGV] Server rejected/flagged BGV for ${recordId}`);
 };

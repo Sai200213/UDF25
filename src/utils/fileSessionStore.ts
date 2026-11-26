@@ -12,6 +12,36 @@ const DB_NAME = 'onboarding_files';
 const STORE_NAME = 'files';
 const DB_VERSION = 1;
 
+async function clearStaleEncryptedEntries(): Promise<void> {
+  try {
+    const db = await openDB();
+    const tx = db.transaction(STORE_NAME, 'readwrite');
+    const store = tx.objectStore(STORE_NAME);
+    const [keys, vals] = await Promise.all([
+      new Promise<IDBValidKey[]>((resolve, reject) => {
+        const r = store.getAllKeys();
+        r.onsuccess = () => resolve(r.result);
+        r.onerror = () => reject(r.error);
+      }),
+      new Promise<any[]>((resolve, reject) => {
+        const r = store.getAll();
+        r.onsuccess = () => resolve(r.result);
+        r.onerror = () => reject(r.error);
+      }),
+    ]);
+    keys.forEach((k, i) => {
+      if (vals[i]?.iv) {
+        store.delete(k);
+      }
+    });
+    await new Promise<void>((resolve, reject) => {
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
+    db.close();
+  } catch {}
+}
+
 // --- Crypto Utils ---
 async function getOrGenerateKey(): Promise<CryptoKey> {
   // PRIVACY HARDENING: Exclusively store key in sessionStorage so it disappears when tab closes.
@@ -21,7 +51,7 @@ async function getOrGenerateKey(): Promise<CryptoKey> {
   } catch {}
 
   let keyStr = sessionStorage.getItem('__fs_key');
-  let rawKey: Uint8Array;
+  let rawKey: Uint8Array | null = null;
   
   if (keyStr) {
     try {
@@ -29,10 +59,13 @@ async function getOrGenerateKey(): Promise<CryptoKey> {
       rawKey = Uint8Array.from(binString, (m) => m.codePointAt(0)!);
     } catch {
       keyStr = null;
+      rawKey = null;
     }
   }
   
-  if (!keyStr) {
+  if (!keyStr || !rawKey) {
+    // Clear stale IndexedDB ciphertexts encrypted under a lost/previous tab key (UDF-AUD-279)
+    await clearStaleEncryptedEntries();
     rawKey = window.crypto.getRandomValues(new Uint8Array(32));
     const binString = Array.from(rawKey, (byte) => String.fromCodePoint(byte)).join("");
     const encoded = btoa(binString);
@@ -165,7 +198,8 @@ export async function getFileFromSession(fieldId: string): Promise<File | null> 
       lastModified: result.lastModified,
     });
   } catch (e) {
-    console.warn('[fileSessionStore] Failed to get file:', e);
+    console.warn('[fileSessionStore] Failed to decrypt/read file, removing stale entry:', e);
+    await removeFileFromSession(fieldId);
     return null;
   }
 }

@@ -7,7 +7,7 @@
 
 import { createUserWithEmailAndPassword } from 'firebase/auth';
 import { doc, setDoc } from 'firebase/firestore';
-import { auth, db } from '../firebase/config.js';
+import { auth, db } from '../firebase/config.ts';
 
 const [,, email, password] = process.argv;
 
@@ -17,8 +17,8 @@ if (!email || !password) {
     process.exit(1);
 }
 
-if (password.length < 8) {
-    console.error('❌ Password must be at least 8 characters.');
+if (password.length < 8 || !/[A-Z]/.test(password) || !/[a-z]/.test(password) || !/[0-9\W_]/.test(password)) {
+    console.error('❌ Password must be at least 8 characters and include uppercase, lowercase, and a number or symbol.');
     process.exit(1);
 }
 
@@ -34,20 +34,20 @@ async function createAdminUser() {
         const user = userCredential.user;
         console.log('✅ Firebase Auth user created:', user.uid);
 
-        // Write to both modern 'staff_accounts' and legacy 'staff' collections for full compatibility
+        const username = email.split('@')[0];
         const staffPayload = {
-            username: email.split('@')[0],
-            email: email,
+            username,
+            usernameLower: username.toLowerCase(),
+            email: email.toLowerCase().trim(),
             name: 'Admin User',
-            roleId: 'role-hr-manager',
+            roleId: 'role-super-admin',
             isDisabled: false,
             createdAt: new Date().toISOString()
         };
 
         await setDoc(doc(db, 'staff_accounts', user.uid), staffPayload);
-        await setDoc(doc(db, 'staff', user.uid), staffPayload);
 
-        console.log('✅ Admin user added to Firestore staff_accounts & staff collections');
+        console.log('✅ Admin user added to Firestore staff_accounts collection');
         console.log('\n🎉 Setup complete! You can now login with:');
         console.log(`   Email: ${email}`);
         console.log('   Password: (the password you provided)');

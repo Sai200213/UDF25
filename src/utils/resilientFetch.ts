@@ -8,21 +8,48 @@
  * - Only retries idempotent operations (GET, HEAD) or safe network read requests.
  */
 
-export async function resilientFetch(input: RequestInfo | URL, init?: RequestInit): Promise<Response> {
+export async function resilientFetch(
+  input: RequestInfo | URL,
+  init?: RequestInit,
+  timeoutMs: number = 15000
+): Promise<Response> {
   const method = (init?.method || 'GET').toUpperCase();
   const isSafeToRetry = method === 'GET' || method === 'HEAD';
 
-  try {
-    return await fetch(input, init);
-  } catch (err: any) {
-    if (err?.name === 'AbortError' || init?.signal?.aborted) throw err;
-    const isNetworkDrop = err?.name === 'TypeError' || (typeof navigator !== 'undefined' && !navigator.onLine);
+  const runAttempt = async (): Promise<Response> => {
+    const controller = new AbortController();
+    const externalSignal = init?.signal;
+    const onExternalAbort = () => controller.abort(externalSignal?.reason);
+    if (externalSignal) {
+      if (externalSignal.aborted) {
+        throw externalSignal.reason ?? new DOMException('The operation was aborted.', 'AbortError');
+      }
+      externalSignal.addEventListener('abort', onExternalAbort, { once: true });
+    }
+    const timer = timeoutMs > 0 ? setTimeout(() => controller.abort(new DOMException('Request timeout', 'TimeoutError')), timeoutMs) : null;
+    try {
+      return await fetch(input, { ...init, signal: controller.signal });
+    } finally {
+      if (timer) clearTimeout(timer);
+      if (externalSignal) externalSignal.removeEventListener('abort', onExternalAbort);
+    }
+  };
 
-    if (isNetworkDrop && isSafeToRetry) {
+  try {
+    return await runAttempt();
+  } catch (err: any) {
+    if (init?.signal?.aborted) throw err;
+    const isTransientFailure =
+      err?.name === 'TypeError' ||
+      err?.name === 'TimeoutError' ||
+      (err?.name === 'AbortError' && !init?.signal?.aborted) ||
+      (typeof navigator !== 'undefined' && !navigator.onLine);
+
+    if (isTransientFailure && isSafeToRetry) {
       // Exactly ONE controlled retry after a 1.5-second recovery window
       await new Promise((resolve) => setTimeout(resolve, 1500));
       if (init?.signal?.aborted) throw new DOMException('The operation was aborted.', 'AbortError');
-      return await fetch(input, init);
+      return await runAttempt();
     }
 
     throw err;

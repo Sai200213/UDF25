@@ -5,9 +5,13 @@ import SectionItem from './SectionItem';
 import Button from './common/Button';
 import Input from './common/Input';
 import { FormSection, FormField, SubmittedFormData, LeaveRequest, AccountUpdateRequest, ResignationRequest, RequestStatus, Role, StaffUser, Permission, User, WorkflowConfig, Site, LeaveBalance, DisciplinaryAction, LeavePolicy, PortalConfig, AuditLogEntry, Notification, DraftSubmission } from '../types';
-import { PlusCircle, LogOut, Settings, Users, CalendarCheck, UserCheck, Home, ShieldHalf, UserPlus, Crown, GitBranch, CheckCircle, AlertCircle, X, MapPin, UserCircle, List, UserCog, FormInput, UserMinus, Gavel, ClipboardList, ChevronDown, ChevronRight, Building, Menu, ChevronLeft, Layout, Bell, FileClock, LayoutDashboard, Search, Briefcase, Archive, Link2, Globe, ShieldCheck, MessageSquare, Trash2, Loader2 } from 'lucide-react';
+import { PlusCircle, LogOut, Settings, Users, CalendarCheck, UserCheck, Home, ShieldHalf, UserPlus, Crown, GitBranch, CheckCircle, AlertCircle, X, MapPin, UserCircle, List, UserCog, FormInput, UserMinus, Gavel, ClipboardList, ChevronDown, ChevronRight, Building, Menu, ChevronLeft, Layout, Bell, FileClock, LayoutDashboard, Search, Briefcase, Archive, Link2, Globe, ShieldCheck, MessageSquare, Trash2, Loader2, Lock, Eye, EyeOff } from 'lucide-react';
+import { EmailAuthProvider, GoogleAuthProvider, reauthenticateWithCredential, reauthenticateWithPopup, signInWithEmailAndPassword } from 'firebase/auth';
 import { AppView } from '../App';
+import { auth } from '../src/firebase/config';
+import { useAuth } from '../src/context/AuthContext';
 import { useData } from '../src/contexts/DataContext';
+import { completeOwnStaffPasswordChange } from '../src/services/staffService';
 
 // Keep AdminDashboardPage static for 0ms instant dashboard opening
 import AdminDashboardPage from './AdminDashboardPage';
@@ -309,6 +313,19 @@ const AdminPortalPage: React.FC<AdminPortalPageProps> = (props) => {
   const [isSidebarHovered, setIsSidebarHovered] = useState(false);
   const [isMobileMenuOpen, setIsMobileMenuOpen] = useState(false);
 
+  const { setUser: setAuthContextUser, lockSession, unlockSession } = useAuth();
+  const [forcePwdCurrent, setForcePwdCurrent] = useState('');
+  const [forcePwdNew, setForcePwdNew] = useState('');
+  const [forcePwdConfirm, setForcePwdConfirm] = useState('');
+  const [forcePwdShowCurrent, setForcePwdShowCurrent] = useState(false);
+  const [forcePwdShowNew, setForcePwdShowNew] = useState(false);
+  const [forcePwdError, setForcePwdError] = useState<string | null>(null);
+  const [forcePwdSubmitting, setForcePwdSubmitting] = useState(false);
+
+  const hasPasswordProvider = Boolean(
+    auth.currentUser?.providerData?.some((p) => p.providerId === 'password')
+  );
+
   const handleSignOut = () => {
     try {
       sessionStorage.removeItem('activeTimelineEmployeeId');
@@ -317,6 +334,81 @@ const AdminPortalPage: React.FC<AdminPortalPageProps> = (props) => {
     } catch { }
     setActiveTimelineEmployeeId(null);
     onLogout();
+  };
+
+  const handleForcePasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setForcePwdError(null);
+
+    if (hasPasswordProvider && !forcePwdCurrent) {
+      setForcePwdError('Please enter your current temporary password.');
+      return;
+    }
+
+    if (
+      forcePwdNew.length < 8 ||
+      forcePwdNew.length > 72 ||
+      !/[A-Z]/.test(forcePwdNew) ||
+      !/[a-z]/.test(forcePwdNew) ||
+      !/([0-9]|[^A-Za-z0-9])/.test(forcePwdNew)
+    ) {
+      setForcePwdError('New password must be 8-72 characters and include uppercase, lowercase, and a number or symbol.');
+      return;
+    }
+
+    if (hasPasswordProvider && forcePwdNew === forcePwdCurrent) {
+      setForcePwdError('New password must be different from your temporary password.');
+      return;
+    }
+
+    if (forcePwdNew !== forcePwdConfirm) {
+      setForcePwdError('New password and confirmation do not match.');
+      return;
+    }
+
+    const fbUser = auth.currentUser;
+    const loginEmail = fbUser?.email || authUser?.email || '';
+    if (!fbUser || !loginEmail) {
+      setForcePwdError('Your session has expired. Please sign out and log in again.');
+      return;
+    }
+
+    setForcePwdSubmitting(true);
+    lockSession();
+    try {
+      if (hasPasswordProvider) {
+        const credential = EmailAuthProvider.credential(loginEmail, forcePwdCurrent);
+        await reauthenticateWithCredential(fbUser, credential);
+      } else {
+        await reauthenticateWithPopup(fbUser, new GoogleAuthProvider());
+      }
+
+      await fbUser.getIdToken(true);
+      await completeOwnStaffPasswordChange(forcePwdNew);
+      await signInWithEmailAndPassword(auth, loginEmail, forcePwdNew);
+
+      if (authUser) {
+        setAuthContextUser({ ...authUser, mustChangePassword: false });
+      }
+      setForcePwdCurrent('');
+      setForcePwdNew('');
+      setForcePwdConfirm('');
+      addToast('Password updated successfully. You now have full access.', 'success');
+    } catch (err: any) {
+      const code = err?.code || '';
+      if (code === 'auth/wrong-password' || code === 'auth/invalid-credential') {
+        setForcePwdError('Current temporary password is incorrect.');
+      } else if (code === 'auth/too-many-requests') {
+        setForcePwdError('Too many failed attempts. Please wait a moment and try again.');
+      } else if (code === 'auth/popup-closed-by-user') {
+        setForcePwdError('Google verification window was closed before finishing.');
+      } else {
+        setForcePwdError(err?.message || 'Failed to update password. Please try again.');
+      }
+    } finally {
+      unlockSession();
+      setForcePwdSubmitting(false);
+    }
   };
 
   const isSidebarExpanded = !isSidebarCollapsed || isSidebarHovered;
@@ -397,7 +489,7 @@ const AdminPortalPage: React.FC<AdminPortalPageProps> = (props) => {
 
     { id: AppView.ADMIN_PORTAL_MASTER_EMPLOYEE_LIST, view: AppView.ADMIN_PORTAL_MASTER_EMPLOYEE_LIST, label: 'Master Employee List', icon: <List size={20} />, visible: canSeeModule(Permission.VIEW_MASTER_EMPLOYEE_LIST, Permission.EMPLOYEES_VIEW) },
     { id: AppView.ADMIN_PORTAL_BGV_MANAGEMENT, view: AppView.ADMIN_PORTAL_BGV_MANAGEMENT, label: 'BGV Clearance', icon: <ShieldCheck size={20} />, visible: isSuperAdmin || hasPermission(Permission.BGV_VIEW) || hasPermission(Permission.BGV_MANAGE) || hasPermission(Permission.BGV_VENDOR) },
-    { id: AppView.ADMIN_PORTAL_TIMELINE_SEARCH, view: AppView.ADMIN_PORTAL_TIMELINE_SEARCH, label: 'Employee Inquiry', icon: <Search size={20} />, visible: isSuperAdmin },
+    { id: AppView.ADMIN_PORTAL_TIMELINE_SEARCH, view: AppView.ADMIN_PORTAL_TIMELINE_SEARCH, label: 'Employee Inquiry', icon: <Search size={20} />, visible: isSuperAdmin || hasPermission(Permission.EMPLOYEES_VIEW_TIMELINE) || hasPermission(Permission.EMPLOYEES_VIEW) },
 
     // Recruitment Group
     {
@@ -418,7 +510,7 @@ const AdminPortalPage: React.FC<AdminPortalPageProps> = (props) => {
       icon: <Building size={20} />,
       visible: true,
       children: [
-        { id: AppView.ADMIN_PORTAL_SITE_MANAGEMENT, view: AppView.ADMIN_PORTAL_SITE_MANAGEMENT, label: 'Site Management', icon: <MapPin size={18} />, visible: canSeeModule(Permission.MANAGE_SITES, Permission.VIEW_SITES, Permission.SITES_VIEW, Permission.SITES_MANAGE) },
+        { id: AppView.ADMIN_PORTAL_SITE_MANAGEMENT, view: AppView.ADMIN_PORTAL_SITE_MANAGEMENT, label: 'Site Management', icon: <MapPin size={18} />, visible: canSeeModule(Permission.MANAGE_SITES, Permission.VIEW_SITES, Permission.SITES_VIEW, Permission.SITES_MANAGE, Permission.SITES_EDIT_INFO) },
         { id: AppView.ADMIN_PORTAL_STAFF_MANAGEMENT, view: AppView.ADMIN_PORTAL_STAFF_MANAGEMENT, label: 'Staff Accounts', icon: <UserPlus size={18} />, visible: hasPermission(Permission.MANAGE_STAFF) },
         { id: AppView.ADMIN_PORTAL_ROLE_MANAGEMENT, view: AppView.ADMIN_PORTAL_ROLE_MANAGEMENT, label: 'Roles & Permissions', icon: <ShieldHalf size={18} />, visible: hasPermission(Permission.MANAGE_ROLES) },
       ]
@@ -437,11 +529,11 @@ const AdminPortalPage: React.FC<AdminPortalPageProps> = (props) => {
         { id: AppView.ADMIN_PORTAL_CLIENT_ID_LIBRARY, view: AppView.ADMIN_PORTAL_CLIENT_ID_LIBRARY, label: 'Client ID Library', icon: <ShieldHalf size={18} />, visible: hasPermission(Permission.MANAGE_SYSTEM) },
         { id: AppView.ADMIN_PORTAL_WORKFLOW_CONFIG, view: AppView.ADMIN_PORTAL_WORKFLOW_CONFIG, label: 'Approval Workflows', icon: <GitBranch size={18} />, visible: hasPermission(Permission.MANAGE_WORKFLOWS) },
         { id: AppView.ADMIN_AUDIT_LOGS, view: AppView.ADMIN_AUDIT_LOGS, label: 'System Audit Logs', icon: <FileClock size={18} />, visible: hasPermission(Permission.VIEW_AUDIT_LOGS) },
-        { id: AppView.ADMIN_LEGACY_SYSTEMS, view: AppView.ADMIN_LEGACY_SYSTEMS, label: 'Legacy Systems', icon: <Archive size={18} />, visible: hasPermission(Permission.MANAGE_SYSTEM) },
+        { id: AppView.ADMIN_LEGACY_SYSTEMS, view: AppView.ADMIN_LEGACY_SYSTEMS, label: 'Legacy Systems', icon: <Archive size={18} />, visible: isSuperAdmin || hasPermission(Permission.MANAGE_SYSTEM) || hasPermission(Permission.EMPLOYEES_IMPORT) },
         { id: AppView.ADMIN_PORTAL_RECYCLE_BIN, view: AppView.ADMIN_PORTAL_RECYCLE_BIN, label: 'Recycle Bin & Undo', icon: <Trash2 size={18} />, visible: isSuperAdmin || hasPermission(Permission.EMPLOYEES_TAB_RECYCLE_BIN) },
       ]
     }
-  ], [userRole, isSuperAdmin]);
+  ], [userRole, isSuperAdmin, authUser]);
 
   // Automatically expand the menu if the current view is inside a child group
   useEffect(() => {
@@ -503,7 +595,7 @@ const AdminPortalPage: React.FC<AdminPortalPageProps> = (props) => {
       case AppView.ADMIN_PORTAL_PROFILE:
         return <AdminStaffProfilePage authUser={authUser} sites={sites} roles={roles} staffUsers={staffUsers} />;
       case AppView.ADMIN_PORTAL_MASTER_EMPLOYEE_LIST:
-        if (!hasPermission(Permission.EMPLOYEES_VIEW)) return accessDenied;
+        if (!canSeeModule(Permission.EMPLOYEES_VIEW, Permission.VIEW_MASTER_EMPLOYEE_LIST)) return accessDenied;
         return <AdminMasterEmployeeListPage
           onDelete={onDeleteSubmission}
           onSoftDelete={onSoftDeleteEmployee} // Fixed: Added missing soft delete prop
@@ -777,6 +869,7 @@ const AdminPortalPage: React.FC<AdminPortalPageProps> = (props) => {
             isSuperAdmin={isSuperAdmin}
             userRole={userRole}
             sites={sites}
+            allowedSiteIds={allowedSiteIds}
             formSections={sections}
             portalConfig={portalConfig}
             setPortalConfig={setPortalConfig}
@@ -784,7 +877,7 @@ const AdminPortalPage: React.FC<AdminPortalPageProps> = (props) => {
         );
 
       case AppView.ADMIN_PORTAL_SITE_MANAGEMENT:
-        if (!canSeeModule(Permission.SITES_MANAGE, Permission.SITES_VIEW)) return accessDenied;
+        if (!canSeeModule(Permission.SITES_MANAGE, Permission.SITES_VIEW, Permission.SITES_EDIT_INFO, Permission.MANAGE_SITES, Permission.VIEW_SITES)) return accessDenied;
         return <AdminSiteManagementPage
           sites={sites}
           allowedSiteIds={allowedSiteIds}
@@ -801,7 +894,7 @@ const AdminPortalPage: React.FC<AdminPortalPageProps> = (props) => {
         />;
       case AppView.ADMIN_PORTAL_DRAFTS:
         if (!hasPermission(Permission.SUBMISSIONS_VIEW_DRAFTS)) return <div className="p-8 text-center text-red-500 font-semibold">Access Denied.</div>;
-        return <AdminDraftsManagementPage drafts={drafts} isSuperAdmin={isSuperAdmin} userRole={userRole} submittedForms={submittedForms} />;
+        return <AdminDraftsManagementPage drafts={drafts} isSuperAdmin={isSuperAdmin} userRole={userRole} submittedForms={submittedForms} allowedSiteIds={allowedSiteIds} authUser={authUser} />;
       case AppView.ADMIN_PORTAL_CORRECTION_REQUESTS:
         if (!hasPermission(Permission.SUBMISSIONS_VIEW_CORRECTION_LINKS)) return <div className="p-8 text-center text-red-500 font-semibold">Access Denied.</div>;
         return (
@@ -816,7 +909,7 @@ const AdminPortalPage: React.FC<AdminPortalPageProps> = (props) => {
           />
         );
       case AppView.ADMIN_PORTAL_EMPLOYEE_TIMELINE:
-        if (!hasPermission(Permission.EMPLOYEES_VIEW_TIMELINE) && !hasPermission(Permission.EMPLOYEES_VIEW)) return accessDenied;
+        if (!isSuperAdmin && !hasPermission(Permission.EMPLOYEES_VIEW_TIMELINE) && !hasPermission(Permission.EMPLOYEES_VIEW)) return accessDenied;
         const currentTimelineId = activeTimelineEmployeeId || timelineEmployeeId || (() => {
           try { return sessionStorage.getItem('activeTimelineEmployeeId'); } catch { return null; }
         })();
@@ -1284,6 +1377,155 @@ const AdminPortalPage: React.FC<AdminPortalPageProps> = (props) => {
           </div>
         ))}
       </div>
+
+      {/* Mandatory First-Login / Post-Reset Staff Password Change Modal (UDF-AUD-400) */}
+      {authUser?.mustChangePassword === true && (
+        <div
+          className="fixed inset-0 z-[9999] bg-slate-950/80 backdrop-blur-sm flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="force-password-change-title"
+        >
+          <div className="bg-white rounded-2xl shadow-2xl border border-slate-200 max-w-md w-full overflow-hidden">
+            <div className="bg-gradient-to-r from-indigo-600 to-slate-900 px-6 py-5 text-white">
+              <div className="flex items-center gap-3">
+                <div className="w-10 h-10 rounded-xl bg-white/15 flex items-center justify-center shrink-0">
+                  <Lock className="w-5 h-5 text-white" />
+                </div>
+                <div>
+                  <h2 id="force-password-change-title" className="text-lg font-bold leading-tight">
+                    Password Change Required
+                  </h2>
+                  <p className="text-xs text-indigo-100 mt-0.5">
+                    Set a new personal password before accessing the Admin Portal.
+                  </p>
+                </div>
+              </div>
+            </div>
+
+            <form onSubmit={handleForcePasswordSubmit} className="p-6 space-y-4">
+              {forcePwdError && (
+                <div className="bg-red-50 border border-red-200 text-red-700 rounded-xl p-3 text-xs flex items-start gap-2">
+                  <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-500" />
+                  <span>{forcePwdError}</span>
+                </div>
+              )}
+
+              {hasPasswordProvider ? (
+                <div>
+                  <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                    Current Temporary Password
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={forcePwdShowCurrent ? 'text' : 'password'}
+                      value={forcePwdCurrent}
+                      onChange={(e) => setForcePwdCurrent(e.target.value)}
+                      autoComplete="current-password"
+                      required
+                      disabled={forcePwdSubmitting}
+                      placeholder="Enter temporary password"
+                      className="w-full px-3.5 py-2.5 pr-10 text-sm border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 outline-none"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setForcePwdShowCurrent((v) => !v)}
+                      className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                      aria-label={forcePwdShowCurrent ? 'Hide current password' : 'Show current password'}
+                    >
+                      {forcePwdShowCurrent ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+              ) : (
+                <p className="text-xs text-slate-600 bg-slate-50 border border-slate-200 rounded-xl p-3">
+                  An administrator requested a password setup for your account. Submitting will verify your Google session and save your new password.
+                </p>
+              )}
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  New Password
+                </label>
+                <div className="relative">
+                  <input
+                    type={forcePwdShowNew ? 'text' : 'password'}
+                    value={forcePwdNew}
+                    onChange={(e) => setForcePwdNew(e.target.value)}
+                    autoComplete="new-password"
+                    required
+                    disabled={forcePwdSubmitting}
+                    placeholder="At least 8 chars (A-Z, a-z, 0-9 or symbol)"
+                    className="w-full px-3.5 py-2.5 pr-10 text-sm border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setForcePwdShowNew((v) => !v)}
+                    className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-slate-600"
+                    aria-label={forcePwdShowNew ? 'Hide new password' : 'Show new password'}
+                  >
+                    {forcePwdShowNew ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                  </button>
+                </div>
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-slate-700 mb-1.5">
+                  Confirm New Password
+                </label>
+                <input
+                  type={forcePwdShowNew ? 'text' : 'password'}
+                  value={forcePwdConfirm}
+                  onChange={(e) => setForcePwdConfirm(e.target.value)}
+                  autoComplete="new-password"
+                  required
+                  disabled={forcePwdSubmitting}
+                  placeholder="Re-enter new password"
+                  className="w-full px-3.5 py-2.5 text-sm border border-slate-300 rounded-xl focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 outline-none"
+                />
+              </div>
+
+              <div className="text-[11px] text-slate-500 bg-slate-50 rounded-xl px-3.5 py-2.5 space-y-1">
+                <p className={forcePwdNew.length >= 8 && forcePwdNew.length <= 72 ? 'text-emerald-600 font-medium' : ''}>
+                  • 8 to 72 characters
+                </p>
+                <p className={/[A-Z]/.test(forcePwdNew) && /[a-z]/.test(forcePwdNew) ? 'text-emerald-600 font-medium' : ''}>
+                  • Both uppercase (A-Z) and lowercase (a-z) letters
+                </p>
+                <p className={/([0-9]|[^A-Za-z0-9])/.test(forcePwdNew) ? 'text-emerald-600 font-medium' : ''}>
+                  • At least one number or special character
+                </p>
+              </div>
+
+              <div className="pt-2 flex items-center justify-between gap-3">
+                <button
+                  type="button"
+                  onClick={handleSignOut}
+                  disabled={forcePwdSubmitting}
+                  className="px-4 py-2.5 text-xs font-semibold text-slate-600 hover:text-slate-900 hover:bg-slate-100 rounded-xl transition flex items-center gap-1.5"
+                >
+                  <LogOut className="w-3.5 h-3.5" />
+                  Sign Out
+                </button>
+                <button
+                  type="submit"
+                  disabled={forcePwdSubmitting}
+                  className="flex-1 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-sm font-semibold py-2.5 px-4 rounded-xl transition flex items-center justify-center gap-2 shadow-sm"
+                >
+                  {forcePwdSubmitting ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      Updating Password...
+                    </>
+                  ) : (
+                    'Update Password & Continue'
+                  )}
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

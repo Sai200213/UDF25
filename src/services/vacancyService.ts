@@ -1,6 +1,6 @@
 
 import { db } from '../firebase/config';
-import { collection, doc, addDoc, updateDoc, deleteDoc, getDocs, query, where, serverTimestamp, limit } from 'firebase/firestore';
+import { collection, doc, addDoc, updateDoc, deleteDoc, getDocs, query, where, orderBy, limit } from 'firebase/firestore';
 import { Vacancy } from '../../types';
 import { logSystemAction } from './auditService';
 
@@ -12,17 +12,24 @@ const VACANCIES_COLLECTION = 'vacancies';
  */
 export const getVacancies = async (siteId?: string): Promise<Vacancy[]> => {
     try {
-        let q;
-        if (siteId) {
-            q = query(collection(db, VACANCIES_COLLECTION), where("siteId", "==", siteId), limit(100));
-        } else {
-            q = query(collection(db, VACANCIES_COLLECTION), limit(100));
+        const orderedQuery = siteId
+            ? query(collection(db, VACANCIES_COLLECTION), where("siteId", "==", siteId), orderBy("createdAt", "desc"), limit(100))
+            : query(collection(db, VACANCIES_COLLECTION), orderBy("createdAt", "desc"), limit(100));
+
+        let snap;
+        try {
+            snap = await getDocs(orderedQuery);
+        } catch {
+            const fallbackQuery = siteId
+                ? query(collection(db, VACANCIES_COLLECTION), where("siteId", "==", siteId), limit(100))
+                : query(collection(db, VACANCIES_COLLECTION), limit(100));
+            snap = await getDocs(fallbackQuery);
         }
 
-        const snap = await getDocs(q);
         return snap.docs
             .map(d => ({ id: d.id, ...(d.data() as object) } as unknown as Vacancy))
-            .filter((v: any) => !v.isDeleted);
+            .filter((v: any) => !v.isDeleted)
+            .sort((a: any, b: any) => String(b.createdAt || b.postedAt || '').localeCompare(String(a.createdAt || a.postedAt || '')));
     } catch (error) {
         console.error("Error fetching vacancies:", error);
         return [];
@@ -80,15 +87,27 @@ export const deleteVacancy = async (id: string, adminUid?: string, adminName?: s
  */
 export const getOpenVacancies = async (): Promise<Vacancy[]> => {
     try {
-        const q = query(
+        const orderedQ = query(
             collection(db, VACANCIES_COLLECTION),
             where("status", "==", "Open"),
+            orderBy("createdAt", "desc"),
             limit(100)
         );
-        const snap = await getDocs(q);
+        let snap;
+        try {
+            snap = await getDocs(orderedQ);
+        } catch {
+            const fallbackQ = query(
+                collection(db, VACANCIES_COLLECTION),
+                where("status", "==", "Open"),
+                limit(100)
+            );
+            snap = await getDocs(fallbackQ);
+        }
         return snap.docs
             .map(d => ({ id: d.id, ...d.data() } as unknown as Vacancy))
-            .filter((v: any) => !v.isDeleted);
+            .filter((v: any) => !v.isDeleted)
+            .sort((a: any, b: any) => String(b.createdAt || b.postedAt || '').localeCompare(String(a.createdAt || a.postedAt || '')));
     } catch (error) {
         console.error("Error fetching public vacancies:", error);
         return [];

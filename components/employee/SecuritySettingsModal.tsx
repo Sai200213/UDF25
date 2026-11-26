@@ -212,7 +212,7 @@ const SecuritySettingsModal: React.FC<SecuritySettingsModalProps> = ({
                                 </div>
 
                                 {/* Optional: Link Google — actual functional button */}
-                                {!isForcedMode && (
+                                {!isForced && (
                                     <div className="bg-blue-50 border border-blue-100 rounded-lg p-3">
                                         <div className="flex items-center justify-between">
                                             <div className="flex items-center gap-2">

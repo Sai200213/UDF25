@@ -55,20 +55,18 @@ const AttendanceCalendar: React.FC<AttendanceCalendarProps> = ({ userId, userNam
         return new Date(currentYear, currentMonth, 1).getDay(); // 0 = Sunday, 1 = Monday...
     }, [currentYear, currentMonth]);
 
-    // Navigate to previous month
+    // Navigate to previous month (setDate(1) first so the 31st never overflows shorter months — UDF-AUD-182)
     const handlePrevMonth = () => {
         setCurrentDate(prev => {
-            const d = new Date(prev);
-            d.setMonth(d.getMonth() - 1);
+            const d = new Date(prev.getFullYear(), prev.getMonth() - 1, 1);
             return d;
         });
     };
 
-    // Navigate to next month
+    // Navigate to next month (setDate(1) first so the 31st never overflows shorter months — UDF-AUD-182)
     const handleNextMonth = () => {
         setCurrentDate(prev => {
-            const d = new Date(prev);
-            d.setMonth(d.getMonth() + 1);
+            const d = new Date(prev.getFullYear(), prev.getMonth() + 1, 1);
             return d;
         });
     };

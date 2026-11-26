@@ -1,6 +1,27 @@
 import https from 'https';
+import fs from 'fs';
+import path from 'path';
+import { fileURLToPath } from 'url';
 
-const FIREBASE_PROJECT_ID = 'hr-portal-unique-delta';
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+function resolveProjectId() {
+  if (process.env.FIREBASE_PROJECT_ID) return process.env.FIREBASE_PROJECT_ID.trim();
+  if (process.argv[3]) return process.argv[3].trim();
+  try {
+    const rcPath = path.resolve(__dirname, '../.firebaserc');
+    const rc = JSON.parse(fs.readFileSync(rcPath, 'utf8'));
+    if (rc?.projects?.default) return rc.projects.default;
+  } catch {}
+  return '';
+}
+
+const FIREBASE_PROJECT_ID = resolveProjectId();
+if (!FIREBASE_PROJECT_ID) {
+  console.error('Missing FIREBASE_PROJECT_ID env var, CLI arg, or .firebaserc default project.');
+  process.exit(1);
+}
 const FIRESTORE_BASE = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents`;
 
 async function fetchFirestore(path_) {

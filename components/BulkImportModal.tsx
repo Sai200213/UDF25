@@ -3,7 +3,7 @@ import { Site, FormSection, FieldType } from '../types';
 import Button from './common/Button';
 import Modal from './common/Modal';
 import { Upload, Download, AlertTriangle, CheckCircle, X, FileText, Loader2, XCircle, Settings, ChevronDown, ChevronRight } from 'lucide-react';
-import { parseCSV, validateBulkImportData, bulkImportEmployees, getBulkImportTemplate, getBulkImportExcelTemplateBlob, checkForDatabaseDuplicates, BulkImportRow, BulkImportResult, DuplicateConflict, ValidationSettings, ValidationSeverity } from '../src/utils/bulkImportUtils';
+import { parseCSV, mapGridToBulkImportRows, validateBulkImportData, bulkImportEmployees, getBulkImportTemplate, getBulkImportExcelTemplateBlob, checkForDatabaseDuplicates, BulkImportRow, BulkImportResult, DuplicateConflict, ValidationSettings, ValidationSeverity } from '../src/utils/bulkImportUtils';
 // Dynamic import of xlsx in handleFileUpload (UDF-AUD-388)
 
 interface BulkImportModalProps {
@@ -59,8 +59,8 @@ const BulkImportModal: React.FC<BulkImportModalProps> = ({
                     const workbook = XLSX.read(data, { type: 'array', raw: false });
                     const firstSheetName = workbook.SheetNames[0];
                     const worksheet = workbook.Sheets[firstSheetName];
-                    const csvContent = XLSX.utils.sheet_to_csv(worksheet);
-                    const rows = parseCSV(csvContent);
+                    const grid = XLSX.utils.sheet_to_json<any[]>(worksheet, { header: 1, raw: false, defval: '' });
+                    const rows = mapGridToBulkImportRows(grid);
                     if (rows.length > 500) {
                         alert("Maximum 500 rows allowed per import. Please reduce rows and try again.");
                         return;
@@ -180,6 +180,7 @@ const BulkImportModal: React.FC<BulkImportModalProps> = ({
         setParsedData([]);
         setValidationErrors([]);
         setValidationWarnings([]);
+        setDuplicateConflicts([]);
         setImportResult(null);
         onClose();
     };
@@ -437,7 +438,8 @@ const BulkImportModal: React.FC<BulkImportModalProps> = ({
                                             <td className="p-2">
                                                 <span className="bg-amber-100 text-amber-800 px-1.5 py-0.5 rounded font-bold uppercase text-[10px]">
                                                     {c.matchType === 'EmployeeID' ? 'ID MATCH' :
-                                                        c.matchType === 'Phone' ? 'PHONE MATCH' : 'AADHAR MATCH'}
+                                                        c.matchType === 'Phone' ? 'PHONE MATCH' :
+                                                        c.matchType === 'PAN' ? 'PAN MATCH' : 'AADHAR MATCH'}
                                                 </span>
                                             </td>
                                             <td className="p-2 text-gray-500 font-mono">{c.employeeId || c.existingRecordId.substring(0, 8)}</td>

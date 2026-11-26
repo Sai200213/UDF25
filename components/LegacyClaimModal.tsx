@@ -9,6 +9,7 @@ import { Shield, Phone, CreditCard, Calendar, Users, Loader2 } from 'lucide-reac
 import { toast } from 'react-hot-toast';
 import { auth } from '../src/firebase/config';
 import { signInWithCustomToken } from 'firebase/auth';
+import { useAuth } from '../src/context/AuthContext';
 
 interface LegacyClaimModalProps {
   isOpen: boolean;
@@ -35,6 +36,7 @@ const METRIC_LABELS: Record<LegacyVerificationMetric, string> = {
 };
 
 const LegacyClaimModal: React.FC<LegacyClaimModalProps> = ({ isOpen, onClose, onSuccess }) => {
+  const { lockSession, unlockSession } = useAuth();
   const [config, setConfig] = useState<LegacyClaimConfig | null>(null);
   const [employeeId, setEmployeeId] = useState('');
   const [verificationData, setVerificationData] = useState<Record<string, string>>({});
@@ -74,11 +76,14 @@ const LegacyClaimModal: React.FC<LegacyClaimModalProps> = ({ isOpen, onClose, on
       
       if (result.success) {
         if (result.token) {
+          lockSession();
           try {
             await signInWithCustomToken(auth, result.token);
             console.log("[LegacyClaimModal] Successfully authenticated with custom token");
           } catch (tokenErr) {
             console.warn("[LegacyClaimModal] Custom token login failed, continuing with current session:", tokenErr);
+          } finally {
+            unlockSession();
           }
         }
         toast.success(`Identity Verified: Welcome back, ${result.employeeName}!`, { duration: 5000 });

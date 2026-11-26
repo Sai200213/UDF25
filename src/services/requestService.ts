@@ -13,22 +13,31 @@ const RESIGNATION_COL = 'resignations';
 const DISCIPLINARY_COL = 'disciplinary_actions';
 
 /**
- * Scans an object for any File instances, uploads them to Firebase Storage,
- * and replaces them with their download URLs. Returns a Firestore-safe copy
- * with all undefined fields recursively removed to prevent setDoc crashes (UDF-AUD-91).
+ * Recursively scans an object or array for File instances, uploads them to Firebase Storage,
+ * and replaces them with their download URLs while stripping undefined fields (UDF-AUD-91, UDF-AUD-165).
  */
 async function uploadFilesInObject(obj: Record<string, any>, storagePath: string): Promise<Record<string, any>> {
-  const sanitizeFirestoreData = (val: any): any => {
-    if (val === undefined || val === null) return null;
-    if (Array.isArray(val)) {
-      return val.filter(v => v !== undefined).map(sanitizeFirestoreData);
+  const processValue = async (val: any, keyPath: string): Promise<any> => {
+    if (val === undefined) return undefined;
+    if (val === null) return null;
+    if (val instanceof File) {
+      const safeName = `${Date.now()}_${val.name.replace(/[^a-zA-Z0-9._-]/g, '_')}`;
+      const url = await uploadFile(val, `${storagePath}/${keyPath}`, safeName);
+      log.log(`[Storage] ✅ Uploaded ${keyPath}: ${val.name}`);
+      return url;
     }
-    if (typeof val === 'object' && !(val instanceof Date) && !(val instanceof File)) {
+    if (Array.isArray(val)) {
+      const mapped = await Promise.all(
+        val
+          .map((item, idx) => (item === undefined ? Promise.resolve(undefined) : processValue(item, `${keyPath}_${idx}`)))
+      );
+      return mapped.filter(v => v !== undefined);
+    }
+    if (typeof val === 'object' && !(val instanceof Date)) {
       const cleanObj: Record<string, any> = {};
       for (const [k, v] of Object.entries(val)) {
-        if (v !== undefined) {
-          cleanObj[k] = sanitizeFirestoreData(v);
-        }
+        if (v === undefined) continue;
+        cleanObj[k] = await processValue(v, `${keyPath}_${k}`);
       }
       return cleanObj;
     }
@@ -37,21 +46,8 @@ async function uploadFilesInObject(obj: Record<string, any>, storagePath: string
 
   const result: Record<string, any> = {};
   for (const [key, value] of Object.entries(obj)) {
-    if (value === undefined) {
-      continue;
-    }
-    if (value instanceof File) {
-      try {
-        const url = await uploadFile(value, storagePath, value.name);
-        result[key] = url;
-        log.log(`[Storage] ✅ Uploaded ${key}: ${value.name}`);
-      } catch (err) {
-        log.error(`[Storage] ❌ Failed to upload ${key}: ${(value as File).name}`, err);
-        result[key] = null; // Don't block the save — nullify the failed file
-      }
-    } else {
-      result[key] = sanitizeFirestoreData(value);
-    }
+    if (value === undefined) continue;
+    result[key] = await processValue(value, key);
   }
   return result;
 }
@@ -330,22 +326,13 @@ export const revertWorkflowRequest = async (
         'resignations': 'RESIGNATIONS'
     } as const;
 
-    try {
-        await processRequestReview({
-            requestType: typeMap[collectionId],
-            requestId: id,
-            action: 'REVERT',
-            targetLevel
-        });
-    } catch (err) {
-        log.warn(`[revertWorkflowRequest] Server callable failed, falling back to direct write:`, err);
-        const docRef = doc(db, collectionId, id);
-        await setDoc(docRef, {
-            status: 'Pending',
-            currentLevel: targetLevel
-        }, { merge: true });
-        await logSystemAction('STATUS_CHANGE', 'SYSTEM', `Reverted ${collectionId} request ${id} to approval level ${targetLevel}`);
-    }
+    // Strictly enforce server-side revert so approvalHistory, leave refunds, and Auth re-enable stay atomic (UDF-AUD-165, UDF-AUD-270)
+    await processRequestReview({
+        requestType: typeMap[collectionId],
+        requestId: id,
+        action: 'REVERT',
+        targetLevel
+    });
 };
 
 

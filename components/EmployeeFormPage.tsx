@@ -18,6 +18,7 @@ import { ref, getDownloadURL, getBlob } from 'firebase/storage';
 import { defaultFormSections } from '../src/constants/defaults';
 import { uploadSubmissionDocument, deleteStorageFile, getSecureURL } from '../src/services/storageService';
 import { saveFileToSession, removeFileFromSession, getAllFilesFromSession, clearFileSession } from '../src/utils/fileSessionStore';
+import { safeRegexTest } from '../src/utils/safeRegex';
 
 // Import employee-specific field components
 import EmployeeTextField from './employeeFormFields/EmployeeTextField';
@@ -829,59 +830,68 @@ const EmployeeFormPage: React.FC<EmployeeFormPageProps> = ({ sections, isLoading
         }
 
         if (!user.isAnonymous) {
-          // FRONT DOOR GUARD: Immediately check if this Google user already has a completed submission
-          try {
-            const { checkIfSubmissionCompleted } = await import('../src/services/employeeService');
-            const subCheck = await checkIfSubmissionCompleted(savedDraftId || undefined, user.uid, user.email);
-            if (subCheck.isSubmitted && !cancelled) {
-              await clearOnboardingSession();
-              setFormData({});
-              setSavedDraftId('');
-              setSubmissionId(subCheck.submissionId || null);
-              setIsSubmitted(true);
-              return;
-            }
-          } catch (chkErr) {
-            console.warn('[Mount] Error checking submission completion:', chkErr);
-          }
+          const tokenRes = await user.getIdTokenResult().catch(() => null);
+          const isLegacyClaimSession =
+            tokenRes?.claims?.authProvider === 'legacy_claim' ||
+            tokenRes?.claims?.isLegacyClaim === true ||
+            !Array.isArray(user.providerData) ||
+            user.providerData.length === 0;
 
-          // Firebase still has an authenticated Google session (e.g. refreshed, navigated back, or reopened browser)
-          setHasSelectedAuth(true);
-          if (!sessionStorage.getItem('isLinkingGoogle')) {
-            setLinkedUid(user.uid);
-          }
-          sessionStorage.setItem(SS_HAS_AUTH, 'true');
-          sessionStorage.setItem(SS_LINKED_UID, JSON.stringify(user.uid));
-
-          // Auto-retrieve Cloud Draft if local form data is empty
-          try {
-            const { getDraftByUser } = await import('../src/services/employeeService');
-            const cloudDraft = await getDraftByUser(user.uid, user.email);
-            if (cloudDraft && cloudDraft.data && !cancelled) {
-              const localData = readSession<Record<string, any>>(SS_FORM_DATA, {});
-              const localHasData = !isFormEmpty(localData, referralInvite);
-
-              if (!localHasData) {
-                setFormData(cloudDraft.data);
-                if (cloudDraft.sectionIndex !== undefined) {
-                  setCurrentStep(cloudDraft.sectionIndex);
-                }
-                setSavedDraftId(cloudDraft.id);
-                const invId = cloudDraft.inviteId || (cloudDraft.data as any)?.__referralInviteId;
-                if (invId) {
-                  restoreReferralFromDraft(invId);
-                }
-                sessionStorage.setItem(SS_SAVED_DRAFT_ID, JSON.stringify(cloudDraft.id));
-                sessionStorage.setItem(SS_FORM_DATA, JSON.stringify(cloudDraft.data));
-                sessionStorage.setItem(SS_CURRENT_STEP, JSON.stringify(cloudDraft.sectionIndex || 0));
-                lastSavedDataRef.current = JSON.stringify({ data: cloudDraft.data || {}, step: cloudDraft.sectionIndex || 0 });
-                setWasRestoredFromSession(true);
-                conflictCheckedForSessionRef.current = true;
-                setTimeout(() => setWasRestoredFromSession(false), 5000);
+          if (!isLegacyClaimSession) {
+            // FRONT DOOR GUARD: Immediately check if this Google user already has a completed submission
+            try {
+              const { checkIfSubmissionCompleted } = await import('../src/services/employeeService');
+              const subCheck = await checkIfSubmissionCompleted(savedDraftId || undefined, user.uid, user.email);
+              if (subCheck.isSubmitted && !cancelled) {
+                await clearOnboardingSession();
+                setFormData({});
+                setSavedDraftId('');
+                setSubmissionId(subCheck.submissionId || null);
+                setIsSubmitted(true);
+                return;
               }
+            } catch (chkErr) {
+              console.warn('[Mount] Error checking submission completion:', chkErr);
             }
-          } catch (draftErr) {
-            console.warn('[Restore] Failed to auto-restore Google draft on mount:', draftErr);
+
+            // Firebase still has an authenticated Google session (e.g. refreshed, navigated back, or reopened browser)
+            setHasSelectedAuth(true);
+            if (!sessionStorage.getItem('isLinkingGoogle')) {
+              setLinkedUid(user.uid);
+            }
+            sessionStorage.setItem(SS_HAS_AUTH, 'true');
+            sessionStorage.setItem(SS_LINKED_UID, JSON.stringify(user.uid));
+
+            // Auto-retrieve Cloud Draft if local form data is empty
+            try {
+              const { getDraftByUser } = await import('../src/services/employeeService');
+              const cloudDraft = await getDraftByUser(user.uid, user.email);
+              if (cloudDraft && cloudDraft.data && !cancelled) {
+                const localData = readSession<Record<string, any>>(SS_FORM_DATA, {});
+                const localHasData = !isFormEmpty(localData, referralInvite);
+
+                if (!localHasData) {
+                  setFormData(cloudDraft.data);
+                  if (cloudDraft.sectionIndex !== undefined) {
+                    setCurrentStep(cloudDraft.sectionIndex);
+                  }
+                  setSavedDraftId(cloudDraft.id);
+                  const invId = cloudDraft.inviteId || (cloudDraft.data as any)?.__referralInviteId;
+                  if (invId) {
+                    restoreReferralFromDraft(invId);
+                  }
+                  sessionStorage.setItem(SS_SAVED_DRAFT_ID, JSON.stringify(cloudDraft.id));
+                  sessionStorage.setItem(SS_FORM_DATA, JSON.stringify(cloudDraft.data));
+                  sessionStorage.setItem(SS_CURRENT_STEP, JSON.stringify(cloudDraft.sectionIndex || 0));
+                  lastSavedDataRef.current = JSON.stringify({ data: cloudDraft.data || {}, step: cloudDraft.sectionIndex || 0 });
+                  setWasRestoredFromSession(true);
+                  conflictCheckedForSessionRef.current = true;
+                  setTimeout(() => setWasRestoredFromSession(false), 5000);
+                }
+              }
+            } catch (draftErr) {
+              console.warn('[Restore] Failed to auto-restore Google draft on mount:', draftErr);
+            }
           }
         } else if (readSession<boolean>(SS_HAS_AUTH, false)) {
           // Firebase has an anonymous session and user previously selected Guest
@@ -1953,8 +1963,7 @@ const EmployeeFormPage: React.FC<EmployeeFormPageProps> = ({ sections, isLoading
       else if (patternString === 'alphanumeric_special') patternString = '^[A-Za-z0-9\\s.,\\-\\/()#&@!:;\'\"]+$';
 
       try {
-        const regex = new RegExp(patternString);
-        const isValid = regex.test(strValue);
+        const isValid = safeRegexTest(patternString, strValue);
 
         if (!isValid) {
           if (patternString === '^[0-9]{10}$') return "Invalid phone number (must be exactly 10 digits).";
@@ -2530,7 +2539,7 @@ const EmployeeFormPage: React.FC<EmployeeFormPageProps> = ({ sections, isLoading
       // Fallback for standard dependent fields
       if (field.type === FieldType.DROPDOWN) {
         fieldToRender.options = getFieldOptions(fieldToRender);
-        if (field.parentFieldId && (!formData[field.parentFieldId] || fieldToRender.options.length === 0)) {
+        if (field.parentFieldId && (!formData[field.parentFieldId] || (fieldToRender.options?.length ?? 0) === 0)) {
           fieldToRender.isDisabled = true;
         }
       }

@@ -120,8 +120,6 @@ const AdminLeaveManagementPage: React.FC<AdminLeaveManagementPageProps> = ({
                 .then(data => setHistoricalRequests(data))
                 .catch(err => console.error('Failed to fetch historical leave data:', err))
                 .finally(() => setIsLoadingHistorical(false));
-        } else {
-            setHistoricalRequests([]);
         }
     }, [filterStatus, allowedSiteIds]);
 
@@ -164,7 +162,9 @@ const AdminLeaveManagementPage: React.FC<AdminLeaveManagementPageProps> = ({
         if (!empBalance) return { total: 0, used: 0, remaining: 0 };
         const bal = empBalance.balances[type];
         if (type === LeaveType.UNPAID) return { total: '∞', used: bal?.used || 0, remaining: '∞' };
-        return { total: bal?.total || 0, used: bal?.used || 0, remaining: (bal?.total || 0) - (bal?.used || 0) };
+        const t = Math.max(0, bal?.total || 0);
+        const u = Math.max(0, bal?.used || 0);
+        return { total: t, used: u, remaining: Math.max(0, t - u) };
     };
 
     const closeDetailsModal = () => {

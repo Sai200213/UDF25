@@ -701,14 +701,21 @@ const App: React.FC = () => {
     }
   }, [authUser]);
 
-  const reorderFields = useCallback(async (sId: string, src: number, dest: number) => {
+  const reorderFields = useCallback(async (sId: string, src: number, dest: number, movedFieldId?: string) => {
     try {
       sendNotification(authUser?.id || 'admin', `Moving field...`, 'info');
       const nextSections = sectionsRef.current.map(s => {
         if (s.id === sId) {
-          const f = [...s.fields].sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
-          const [rem] = f.splice(src, 1);
-          f.splice(dest, 0, rem);
+          const f = [...s.fields].sort((a, b) => (a.order ?? Number.MAX_SAFE_INTEGER) - (b.order ?? Number.MAX_SAFE_INTEGER));
+          let actualSrc = movedFieldId ? f.findIndex(x => x.id === movedFieldId) : src;
+          if (actualSrc < 0 || actualSrc >= f.length) actualSrc = src;
+          const delta = dest - src;
+          const actualDest = movedFieldId
+            ? Math.max(0, Math.min(f.length - 1, actualSrc + delta))
+            : dest;
+          if (actualSrc < 0 || actualSrc >= f.length || actualDest < 0 || actualDest >= f.length) return s;
+          const [rem] = f.splice(actualSrc, 1);
+          f.splice(actualDest, 0, rem);
           return { ...s as any, fields: f.map((x, i) => ({ ...x as any, order: i })) };
         }
         return s;
@@ -1068,13 +1075,6 @@ const App: React.FC = () => {
   // Initial Seeding for Super Admin (Subscriptions are managed centrally by DataContext)
   useEffect(() => {
     if (authUser?.type === UserType.ADMIN && isSuperAdmin) {
-      const defaultEditableFields = [
-        'eb3617dc-9f1d-475d-a2db-005b6bc2500c',
-        '8532f460-7bcf-4831-ab62-96375b80e6ab',
-        '1a35eaa7-d302-4e49-8649-e85cab8b3b77',
-        '3519c111-aaa6-4fe0-8d83-d03dd7612e28',
-        '86854000-7727-40bb-9932-09e28e443ad8'
-      ];
       seedInitialData(
         defaultRoles, defaultSites, defaultWorkflows, defaultPortalConfig as any,
         defaultLeavePolicy, defaultStaff, defaultFormSections, defaultEditableFields
@@ -1116,12 +1116,15 @@ const App: React.FC = () => {
 
       // Overlay with actual remaining balance from Firestore
       if (emp.leaveBalance) {
-        Object.entries(emp.leaveBalance).forEach(([dbKey, remaining]) => {
+        Object.entries(emp.leaveBalance).forEach(([dbKey, rawRemaining]) => {
           const typeId = keyMap[dbKey] || dbKey;
-          if (empBalances[typeId]) {
+          if (empBalances[typeId] && rawRemaining !== undefined && rawRemaining !== null) {
+            const total = empBalances[typeId].total;
+            const numRaw = Number(rawRemaining);
+            const remaining = numRaw < 0 ? Math.max(0, total + numRaw) : Math.max(0, numRaw);
+            const used = numRaw < 0 ? Math.min(total, -numRaw) : Math.max(0, total - remaining);
             empBalances[typeId].remaining = remaining;
-            // In our current model, 'used' is calculated as total - remaining
-            empBalances[typeId].used = Math.max(0, empBalances[typeId].total - (remaining as number));
+            empBalances[typeId].used = used;
           }
         });
       }
@@ -1171,20 +1174,8 @@ const App: React.FC = () => {
           setSubmittedForms(mapped);
         });
       }
-    } else if (authUser.type === UserType.EMPLOYEE) {
-      if (!hasSubmissionsSubscribedRef.current) {
-        hasSubmissionsSubscribedRef.current = true;
-        log.log(`Setting up personal submission subscription for Employee: ${authUser.id}`);
-        submissionsUnsubRef.current = subscribeToSubmissionsByUid(authUser.id, (data) => {
-          const mapped = data.map(d => ({
-            ...d,
-            data: d.formData,
-            submissionDate: typeof d.timestamp === 'object' ? new Date().toISOString() : d.timestamp,
-          } as unknown as SubmittedFormData));
-          setSubmittedForms(mapped);
-        });
-      }
-    } else {
+    } else if (authUser.type !== UserType.EMPLOYEE) {
+      // Employee submissions are subscribed once inside DataContext to avoid duplicate listeners (UDF-AUD-61)
       setSubmittedForms([]);
     }
   }, [authUser, setSubmittedForms, currentView]);
@@ -1772,10 +1763,13 @@ const App: React.FC = () => {
       setIsAuthenticating(true);
       try {
         const { auth } = await import('./src/firebase/config');
-        const { GoogleAuthProvider, signInWithPopup } = await import('firebase/auth');
+        const { GoogleAuthProvider, reauthenticateWithPopup } = await import('firebase/auth');
 
         if (!auth.currentUser && !authUser) {
           throw new Error("You must be signed in with your administrator account to authorize Deep Purge.");
+        }
+        if (!auth.currentUser) {
+          throw new Error("Active Firebase Auth session missing. Please log in again.");
         }
 
         // Capture current admin active email BEFORE launching popup (UDF-AUD-63)
@@ -1784,7 +1778,8 @@ const App: React.FC = () => {
         const provider = new GoogleAuthProvider();
         provider.setCustomParameters({ prompt: 'select_account' });
 
-        const result = await signInWithPopup(auth, provider);
+        // Re-authenticate active user directly without replacing global auth.currentUser
+        const result = await reauthenticateWithPopup(auth.currentUser, provider);
         const signedInEmail = (result.user.email || '').toLowerCase().trim();
 
         if (signedInEmail && activeEmail && signedInEmail !== activeEmail) {
@@ -2167,49 +2162,72 @@ const App: React.FC = () => {
           }
         }
 
-        // Migrate files in storage (check both subId and linkedUid)
+        // Read active employee record first so we collect all possible upload UID prefixes (subId, linkedUid, custom-token uid)
+        const empSnap = await getDoc(empRef);
+        const empData = empSnap.exists() ? (empSnap.data() as any) : null;
+        const subData = subSnap.exists() ? (subSnap.data() as any) : null;
+        const candidatePrefixes = Array.from(new Set([
+          subId,
+          employeeId,
+          empData?.employeeId,
+          subData?.employeeId,
+          empData?.portalId,
+          subData?.linkedUid,
+          subData?.uid,
+          empData?.linkedUid,
+          empData?.uid
+        ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0)));
+
+        // Migrate files in storage across all possible onboarding prefixes
         const { moveStorageFiles } = await import('./src/services/storageService');
-        await moveStorageFiles(`onboarding/${subId}`, `employees/${employeeId}`);
-        if (subSnap.exists() && subSnap.data()?.linkedUid && subSnap.data().linkedUid !== subId) {
+        for (const prefixId of candidatePrefixes) {
           try {
-            await moveStorageFiles(`onboarding/${subSnap.data().linkedUid}`, `employees/${employeeId}`);
+            await moveStorageFiles(`onboarding/${prefixId}`, `employees/${employeeId}`);
           } catch {}
         }
 
-        // Read active employee record to update dynamic storage paths
-        const empSnap = await getDoc(empRef);
-        if (empSnap.exists()) {
-          const empData = empSnap.data() as any;
-          const rewriteStoragePaths = (obj: any, oldPrefix: string, newPrefix: string): any => {
+        if (empData) {
+          const newPrefix = `employees/${employeeId}`;
+          const oldPrefixes = candidatePrefixes.map(p => `onboarding/${p}`);
+          const rewriteStoragePaths = (obj: any): any => {
             if (!obj) return obj;
             if (typeof obj !== 'object') return obj;
             if (Array.isArray(obj)) {
-              return obj.map(item => rewriteStoragePaths(item, oldPrefix, newPrefix));
+              return obj.map(item => rewriteStoragePaths(item));
             }
             const newObj: any = {};
             for (const key of Object.keys(obj)) {
               const val = obj[key];
               if (val && typeof val === 'object' && val.storagePath && typeof val.storagePath === 'string') {
-                newObj[key] = {
-                  ...val,
-                  storagePath: val.storagePath.replace(oldPrefix, newPrefix)
-                };
-              } else if (typeof val === 'string' && val.includes(oldPrefix)) {
-                newObj[key] = val.replace(oldPrefix, newPrefix);
+                let updatedPath = val.storagePath;
+                for (const op of oldPrefixes) {
+                  if (updatedPath.includes(op)) {
+                    updatedPath = updatedPath.replace(op, newPrefix);
+                    break;
+                  }
+                }
+                newObj[key] = { ...val, storagePath: updatedPath };
+              } else if (typeof val === 'string' && oldPrefixes.some(op => val.includes(op))) {
+                let updatedStr = val;
+                for (const op of oldPrefixes) {
+                  if (updatedStr.includes(op)) {
+                    updatedStr = updatedStr.replace(op, newPrefix);
+                    break;
+                  }
+                }
+                newObj[key] = updatedStr;
               } else {
-                newObj[key] = rewriteStoragePaths(val, oldPrefix, newPrefix);
+                newObj[key] = rewriteStoragePaths(val);
               }
             }
             return newObj;
           };
 
-          const oldPrefix = `onboarding/${sourceUid}`;
-          const newPrefix = `employees/${employeeId}`;
           if (empData.profileData) {
-            updateData.profileData = rewriteStoragePaths(empData.profileData, oldPrefix, newPrefix);
+            updateData.profileData = rewriteStoragePaths(empData.profileData);
           }
           if (empData.data) {
-            updateData.data = rewriteStoragePaths(empData.data, oldPrefix, newPrefix);
+            updateData.data = rewriteStoragePaths(empData.data);
           }
         }
 
@@ -2527,7 +2545,14 @@ const App: React.FC = () => {
     leavePolicy: leavePolicy,
     portalConfig: portalConfig,
     sites: sites, // Added this
-    notifications: notifications.filter(n => n.targetUserId === authUser?.id || (authUser?.employeeId && n.targetUserId === authUser.employeeId) || (authUser?.portalId && n.targetUserId === authUser.portalId)),
+    notifications: notifications.filter(n =>
+      n.targetUserId === authUser?.id ||
+      (authUser?.employeeId && n.targetUserId === authUser.employeeId) ||
+      (authUser?.portalId && n.targetUserId === authUser.portalId) ||
+      n.targetUserId === 'ROLE:employee' ||
+      n.targetUserId === 'ROLE:role-security-guard' ||
+      ((authUser as any)?.roleId && n.targetUserId === `ROLE:${(authUser as any).roleId}`)
+    ),
     markNotificationAsRead: markNotificationAsRead,
     markAllNotificationsAsRead: () => markAllNotificationsAsRead(authUser?.id || ''),
   };

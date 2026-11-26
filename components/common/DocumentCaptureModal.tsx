@@ -143,26 +143,7 @@ export const DocumentCaptureModal: React.FC<DocumentCaptureModalProps> = ({
   // ID Card ~ 1.586 (85.6mm x 53.98mm), otherwise A4 ~ 0.707 (vertical)
   const targetAspectRatio = isIdCard ? 1.586 : 0.707;
 
-  // List available video input devices (cameras)
-  useEffect(() => {
-    if (mode === 'camera' && isOpen) {
-      navigator.mediaDevices.enumerateDevices()
-        .then(devices => {
-          const videoDevices = devices.filter(d => d.kind === 'videoinput');
-          setCameras(videoDevices);
-          if (videoDevices.length > 0 && !selectedCamera) {
-            // Prefer back camera (environment) if available
-            const backCam = videoDevices.find(d => d.label.toLowerCase().includes('back') || d.label.toLowerCase().includes('environment'));
-            setSelectedCamera(backCam ? backCam.deviceId : videoDevices[0].deviceId);
-          }
-        })
-        .catch(err => {
-          console.error("Error listing cameras:", err);
-        });
-    }
-  }, [mode, isOpen]);
-
-  // Start Camera Stream
+  // Start Camera Stream (enumerateDevices runs AFTER getUserMedia permission grant — UDF-AUD-419)
   const startCamera = async (deviceId?: string) => {
     setIsCameraLoading(true);
     setCameraError(null);
@@ -231,6 +212,10 @@ export const DocumentCaptureModal: React.FC<DocumentCaptureModalProps> = ({
   const capturePhoto = () => {
     if (!videoRef.current) return;
     const video = videoRef.current;
+    if (video.videoWidth === 0 || video.videoHeight === 0) {
+      setCameraError("Camera feed is still initializing. Please wait a second and try again.");
+      return;
+    }
 
     // Create a high quality offscreen canvas to capture the frame
     const captureCanvas = document.createElement('canvas');

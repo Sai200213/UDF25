@@ -186,10 +186,8 @@ export const googleSignInForOnboarding = async () => {
             throw error;
         }
     } else {
-        // Web fallback
+        // Web fallback — avoid downgrading global auth singleton persistence (UDF-AUD-148)
         const { signInWithPopup: popup } = await import('firebase/auth');
-        const { setPersistence, browserSessionPersistence } = await import('firebase/auth');
-        await setPersistence(auth, browserSessionPersistence);
         const provider = new GoogleAuthProvider();
         provider.setCustomParameters({
             prompt: 'select_account'
@@ -201,17 +199,39 @@ export const googleSignInForOnboarding = async () => {
 
 /**
  * Links the current anonymous onboarding user to a Google account.
- * When the user is already signed in anonymously, linkWithPopup preserves their existing UID!
+ * When the user is already signed in anonymously, linking preserves their existing UID!
  * This ensures the draft in Firestore remains 100% owned by the same UID with zero permission errors.
  */
 export const googleLinkForOnboarding = async (): Promise<{ user: any; wasLinked: boolean }> => {
+    const { linkWithPopup, signInWithPopup, GoogleAuthProvider } = await import('firebase/auth');
+
     if (Capacitor.isNativePlatform()) {
-        const user = await googleSignInForOnboarding();
-        return { user, wasLinked: false };
+        await GoogleAuth.initialize({
+            clientId: GOOGLE_CLIENT_ID,
+            scopes: ['profile', 'email'],
+        });
+        const result = await GoogleAuth.signIn();
+        if (!result.authentication?.idToken) {
+            throw new Error('No ID token received from native Google Sign-In');
+        }
+        const credential = GoogleAuthProvider.credential(result.authentication.idToken);
+        const currentUser = auth.currentUser;
+        if (currentUser && currentUser.isAnonymous) {
+            try {
+                const linked = await linkWithCredential(currentUser, credential);
+                return { user: linked.user, wasLinked: true };
+            } catch (linkError: any) {
+                if (linkError?.code === 'auth/credential-already-in-use') {
+                    const signedIn = await signInWithCredential(auth, credential);
+                    return { user: signedIn.user, wasLinked: false };
+                }
+                throw linkError;
+            }
+        }
+        const signedIn = await signInWithCredential(auth, credential);
+        return { user: signedIn.user, wasLinked: false };
     }
 
-    const { linkWithPopup, signInWithPopup, GoogleAuthProvider, setPersistence, browserSessionPersistence } = await import('firebase/auth');
-    await setPersistence(auth, browserSessionPersistence);
     const provider = new GoogleAuthProvider();
     provider.setCustomParameters({ prompt: 'select_account' });
 

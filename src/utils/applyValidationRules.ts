@@ -46,7 +46,9 @@ const EXACT_RULES: Record<string, ValidationRule> = {
 
     // Family Details
     "father's name": { allowedPattern: 'alphanumeric_special', minLength: 2, maxLength: 100 },
+    "father name": { allowedPattern: 'alphanumeric_special', minLength: 2, maxLength: 100 },
     "mother's name": { allowedPattern: 'alphanumeric_special', minLength: 2, maxLength: 100 },
+    "mother name": { allowedPattern: 'alphanumeric_special', minLength: 2, maxLength: 100 },
     "father's mobile number": { allowedPattern: 'numbers', minLength: 10, maxLength: 10 },
     "mother's mobile number": { allowedPattern: 'numbers', minLength: 10, maxLength: 10 },
 
@@ -55,6 +57,7 @@ const EXACT_RULES: Record<string, ValidationRule> = {
     'pan card no': { allowedPattern: 'alphanumeric', minLength: 10, maxLength: 10 },
     'uan no or epfo': { allowedPattern: 'alphanumeric', minLength: 5, maxLength: 25 },
     'esic no': { allowedPattern: 'alphanumeric', minLength: 5, maxLength: 20 },
+    'esi no': { allowedPattern: 'alphanumeric', minLength: 5, maxLength: 20 },
     'pvc number (if yes)': { allowedPattern: 'alphanumeric', minLength: 3, maxLength: 30 },
 
     // Bank Details
@@ -119,9 +122,9 @@ export async function runMigration() {
 
                 const getValidationRules = (fLabel: string) => {
                     const lbl = (fLabel || '').toLowerCase().trim();
-                    let rule = EXACT_RULES[lbl];
+                    let rule: any = EXACT_RULES[lbl];
                     if (!rule && ['Text Input', 'Text Area'].includes(field.type)) {
-                        rule = getKeywordRule(lbl) || null;
+                        rule = getKeywordRule(lbl) || undefined;
                     }
                     return rule || {};
                 };

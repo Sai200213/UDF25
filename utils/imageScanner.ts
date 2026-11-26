@@ -12,7 +12,7 @@ const getGrayscale = (pixels: Uint8ClampedArray, width: number, height: number):
 
 /**
  * Calculates client-side image blur using Laplacian Variance.
- * A score below 12.0 generally indicates standard text is blurry or out-of-focus.
+ * A score below 50.0 generally indicates document text is blurry or out-of-focus.
  */
 export const checkImageBlurry = (imgElement: HTMLImageElement): { score: number; isBlurry: boolean } => {
   const canvas = document.createElement('canvas');

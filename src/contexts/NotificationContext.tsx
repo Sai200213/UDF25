@@ -29,9 +29,13 @@ export const NotificationProvider: React.FC<{ children: ReactNode }> = ({ childr
         }
 
         const isVendor = (user as any).isBgvVendor || (user as any).roleId === 'role-bgv-vendor' || (user as any).roleId === 'bgv-vendor';
+        const isGlobalAdmin = !isVendor && (
+            user.isSuperAdmin === true ||
+            (user as any).roleId === 'role-super-admin' ||
+            (user as any).roleId === 'super-admin'
+        );
         const targetIds = [user.id];
-        const isStaffOrAdmin = !isVendor && (user.type === UserType.ADMIN || user.isSuperAdmin || (user.type as string) === 'Staff');
-        if (isStaffOrAdmin) {
+        if (isGlobalAdmin) {
             targetIds.push('all_admins', 'admin');
         }
         if ((user as any).roleId && (user as any).roleId !== 'guest' && (user as any).roleId !== 'candidate') {
@@ -56,7 +60,7 @@ export const NotificationProvider: React.FC<{ children: ReactNode }> = ({ childr
         const activeTargets = targetIds.slice(0, 10);
 
         const unsubscribers: (() => void)[] = [];
-        const notifMap = new Map<string, Notification>();
+        const perTargetMaps = new Map<string, Map<string, Notification>>();
 
         activeTargets.forEach((targetId) => {
             const q = query(
@@ -66,6 +70,7 @@ export const NotificationProvider: React.FC<{ children: ReactNode }> = ({ childr
             );
 
             const unsub = onSnapshot(q, (snapshot) => {
+                const targetMap = new Map<string, Notification>();
                 snapshot.forEach((docSnap) => {
                     const data = docSnap.data();
                     const readByList: string[] = Array.isArray(data.readBy) ? data.readBy : [];
@@ -74,7 +79,7 @@ export const NotificationProvider: React.FC<{ children: ReactNode }> = ({ childr
                         Boolean(user.employeeId && readByList.includes(user.employeeId)) ||
                         Boolean(user.portalId && readByList.includes(user.portalId));
 
-                    notifMap.set(docSnap.id, {
+                    targetMap.set(docSnap.id, {
                         id: docSnap.id,
                         targetUserId: data.targetUserId,
                         type: data.type || 'info',
@@ -86,13 +91,15 @@ export const NotificationProvider: React.FC<{ children: ReactNode }> = ({ childr
                     });
                 });
 
-                snapshot.docChanges().forEach(change => {
-                    if (change.type === 'removed') {
-                        notifMap.delete(change.doc.id);
-                    }
+                // Replace strictly this listener's slice so removals never clobber other targets (UDF-AUD-409)
+                perTargetMaps.set(targetId, targetMap);
+
+                const merged = new Map<string, Notification>();
+                perTargetMaps.forEach((m) => {
+                    m.forEach((val, key) => merged.set(key, val));
                 });
 
-                const list = Array.from(notifMap.values());
+                const list = Array.from(merged.values());
                 list.sort((a, b) => new Date(b.timestamp).getTime() - new Date(a.timestamp).getTime());
                 setNotifications(list);
             }, (err) => {
@@ -136,7 +143,7 @@ export const NotificationProvider: React.FC<{ children: ReactNode }> = ({ childr
             setNotifications(prev => [newNotif, ...prev.filter(n => n.id !== notifId)]);
         }
 
-        // Persist via secure Cloud Function with fallback
+        // Persist strictly via secure Cloud Function (UDF-AUD-11, UDF-AUD-108)
         try {
             const sendFn = httpsCallable<{ id: string; targetUserId: string; message: string; type: string; link: any }, { success: boolean }>(functions, 'sendNotificationServer');
             await sendFn({
@@ -147,15 +154,7 @@ export const NotificationProvider: React.FC<{ children: ReactNode }> = ({ childr
                 link: (link || null) as any
             });
         } catch (serverErr) {
-            console.warn("Failed to persist notification via Cloud Function, attempting direct Firestore write:", serverErr);
-            try {
-                await setDoc(doc(db, 'notifications', notifId), {
-                    ...newNotif,
-                    createdAt: serverTimestamp()
-                });
-            } catch (err) {
-                console.warn("Failed to persist notification to Firestore fallback:", err);
-            }
+            console.warn("Failed to persist notification via Cloud Function:", serverErr);
         }
 
     }, [user]);
@@ -165,14 +164,17 @@ export const NotificationProvider: React.FC<{ children: ReactNode }> = ({ childr
         try {
             const notif = notifications.find(n => n.id === id);
             const isBroadcast = notif && (notif.targetUserId === 'all_admins' || notif.targetUserId === 'admin' || notif.targetUserId.startsWith('ROLE:'));
-            if (isBroadcast && user?.id) {
-                await updateDoc(doc(db, 'notifications', id), {
-                    readBy: arrayUnion(user.id)
-                });
+            const alreadyInReadBy = Array.isArray((notif as any)?.readBy) && user?.id && (notif as any).readBy.includes(user.id);
+            if (isBroadcast) {
+                if (user?.id && !alreadyInReadBy) {
+                    await updateDoc(doc(db, 'notifications', id), {
+                        readBy: arrayUnion(user.id)
+                    });
+                }
             } else {
                 await updateDoc(doc(db, 'notifications', id), {
                     read: true,
-                    ...(user?.id ? { readBy: arrayUnion(user.id) } : {})
+                    ...(user?.id && !alreadyInReadBy ? { readBy: arrayUnion(user.id) } : {})
                 });
             }
         } catch (err) {
@@ -182,10 +184,23 @@ export const NotificationProvider: React.FC<{ children: ReactNode }> = ({ childr
 
     const markAllNotificationsAsRead = useCallback(async (userId: string) => {
         const myTargets = new Set<string>([userId]);
+        if (user?.id) myTargets.add(user.id);
         if (user?.employeeId) myTargets.add(user.employeeId);
         if (user?.portalId) myTargets.add(user.portalId);
+        if ((user as any)?.roleId && (user as any).roleId !== 'guest' && (user as any).roleId !== 'candidate') {
+            myTargets.add(`ROLE:${(user as any).roleId}`);
+        }
+        if (user?.type === UserType.EMPLOYEE || (user as any)?.isEmployee) {
+            myTargets.add('ROLE:employee');
+            myTargets.add('ROLE:role-security-guard');
+        }
         const isVendor = (user as any)?.isBgvVendor || (user as any)?.roleId === 'role-bgv-vendor' || (user as any)?.roleId === 'bgv-vendor';
-        if (!isVendor && (user?.type === UserType.ADMIN || user?.isSuperAdmin)) {
+        const isGlobalAdmin = !isVendor && (
+            user?.isSuperAdmin === true ||
+            (user as any)?.roleId === 'role-super-admin' ||
+            (user as any)?.roleId === 'super-admin'
+        );
+        if (isGlobalAdmin) {
             myTargets.add('all_admins');
             myTargets.add('admin');
         }
@@ -200,20 +215,28 @@ export const NotificationProvider: React.FC<{ children: ReactNode }> = ({ childr
         try {
             const batch = writeBatch(db);
             const unread = notifications.filter(n => !n.read && myTargets.has(n.targetUserId));
+            let opCount = 0;
             unread.slice(0, 50).forEach(n => {
                 const isBroadcast = n.targetUserId === 'all_admins' || n.targetUserId === 'admin' || n.targetUserId.startsWith('ROLE:');
-                if (isBroadcast && user?.id) {
-                    batch.update(doc(db, 'notifications', n.id), {
-                        readBy: arrayUnion(user.id)
-                    });
+                const alreadyInReadBy = Array.isArray((n as any).readBy) && user?.id && (n as any).readBy.includes(user.id);
+                if (isBroadcast) {
+                    if (user?.id && !alreadyInReadBy) {
+                        batch.update(doc(db, 'notifications', n.id), {
+                            readBy: arrayUnion(user.id)
+                        });
+                        opCount++;
+                    }
                 } else {
                     batch.update(doc(db, 'notifications', n.id), {
                         read: true,
-                        ...(user?.id ? { readBy: arrayUnion(user.id) } : {})
+                        ...(user?.id && !alreadyInReadBy ? { readBy: arrayUnion(user.id) } : {})
                     });
+                    opCount++;
                 }
             });
-            await batch.commit();
+            if (opCount > 0) {
+                await batch.commit();
+            }
         } catch (err) {
             console.warn("Failed to batch update notifications in Firestore:", err);
         }

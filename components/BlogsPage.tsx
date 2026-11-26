@@ -1,6 +1,9 @@
 import React, { useEffect, useState } from 'react';
 import { useNavigate, useParams } from 'react-router-dom';
-import { Vacancy, UserType } from '../types';
+import { Vacancy, UserType, Site } from '../types';
+import { getSites } from '../src/services/siteService';
+import { defaultFormSections } from '../src/constants/defaults';
+import { buildVacancyApplyUrl } from '../src/utils/vacancyUtils';
 import { 
     ExternalLink, 
     MapPin, 
@@ -16,7 +19,6 @@ import {
     Search,
     Lock
 } from 'lucide-react';
-import AdSenseUnit from './common/AdSenseUnit';
 import PublicHeader from './common/PublicHeader';
 import { sanitizeHtml } from '../src/utils/sanitizeHtml';
 import PublicFooter from './common/PublicFooter';
@@ -44,6 +46,7 @@ const BlogsPage: React.FC = () => {
 
     const [posts, setPosts] = useState<BlogPost[]>([]);
     const [vacancies, setVacancies] = useState<Vacancy[]>([]);
+    const [sites, setSites] = useState<Site[]>([]);
     const [loading, setLoading] = useState(true);
     const [expandedRole, setExpandedRole] = useState<string | null>(null);
     const [selectedPost, setSelectedPost] = useState<BlogPost | null>(null);
@@ -116,12 +119,14 @@ const BlogsPage: React.FC = () => {
 
     const loadInitialData = async () => {
         try {
-            const [postsData, vacancyData] = await Promise.all([
+            const [postsData, vacancyData, sitesData] = await Promise.all([
                 getBlogPosts(),
-                import('../src/services/vacancyService').then(m => m.getOpenVacancies())
+                import('../src/services/vacancyService').then(m => m.getOpenVacancies()),
+                getSites().catch(() => [])
             ]);
             setPosts(postsData);
             setVacancies(vacancyData);
+            setSites(sitesData);
         } catch (err) {
             console.error("Failed to load blogs data", err);
         } finally {
@@ -169,8 +174,7 @@ const BlogsPage: React.FC = () => {
     };
 
     const handleApply = (vacancy: Vacancy) => {
-        const role = (vacancy as any).designation || vacancy.title;
-        navigate(`/join?siteId=${encodeURIComponent(vacancy.siteId)}&role=${encodeURIComponent(role)}`);
+        navigate(buildVacancyApplyUrl(vacancy, sites, defaultFormSections));
     };
 
     const categories = React.useMemo(() => {
@@ -288,14 +292,6 @@ const BlogsPage: React.FC = () => {
 
                         {/* Sidebar Column */}
                         <aside className="lg:col-span-4 lg:sticky lg:top-8 space-y-6 w-full">
-                            {/* Ad Slot */}
-                            <div className="bg-white rounded-3xl border border-slate-200 p-4 shadow-3xs">
-                                <span className="text-[10px] uppercase font-bold text-slate-400 tracking-widest block mb-2 text-center">
-                                    Advertisement
-                                </span>
-                                <AdSenseUnit slot="3333333333" format="rectangle" />
-                            </div>
-
                             {/* Related Articles Widget */}
                             <div className="bg-white rounded-3xl border border-slate-200 p-6 shadow-3xs">
                                 <h3 className="text-sm font-extrabold text-slate-900 border-b border-slate-100 pb-3 mb-4 flex items-center">
@@ -333,14 +329,6 @@ const BlogsPage: React.FC = () => {
                                 ))}
                                 </div>
                             </div>
-
-                            {/* Sidebar Bottom Ad Slot */}
-                            <div className="bg-white rounded-3xl border border-slate-200 p-4 shadow-3xs">
-                                <span className="text-[10px] uppercase font-bold text-slate-400 tracking-widest block mb-2 text-center">
-                                    Advertisement
-                                </span>
-                                <AdSenseUnit slot="4444444444" format="rectangle" />
-                            </div>
                         </aside>
 
                     </div>
@@ -361,11 +349,6 @@ const BlogsPage: React.FC = () => {
                             Learn about PF/ESI benefits, guarding guidelines, and official corporate updates.
                         </p>
                     </div>
-                </div>
-
-                {/* Top Ad banner */}
-                <div className="my-8 max-w-6xl mx-auto px-4 w-full">
-                    <AdSenseUnit slot="1111111111" format="horizontal" />
                 </div>
 
                 {/* Main Content split layout */}
@@ -481,11 +464,6 @@ const BlogsPage: React.FC = () => {
                             )}
                         </div>
                     </div>
-                </div>
-
-                {/* Bottom Ad Unit */}
-                <div className="my-8 max-w-6xl mx-auto px-4 w-full">
-                    <AdSenseUnit slot="7777777777" format="horizontal" />
                 </div>
                 </>
             )}

@@ -28,6 +28,7 @@ const EmployeeLoginPage: React.FC<EmployeeLoginPageProps> = ({
   
   // SSO and Candidate flows
   const [ssoRedirectUrl, setSsoRedirectUrl] = useState<string | null>(null);
+  const [hasPendingGoogleSso, setHasPendingGoogleSso] = useState(false);
   const [isPublicCandidate, setIsPublicCandidate] = useState(false);
   const [authenticatedUserEmail, setAuthenticatedUserEmail] = useState('');
   const [authenticatedUserName, setAuthenticatedUserName] = useState('');
@@ -44,8 +45,8 @@ const EmployeeLoginPage: React.FC<EmployeeLoginPageProps> = ({
   React.useEffect(() => {
     const params = new URLSearchParams(window.location.search);
     if (params.get('sso') === 'google') {
-      log.log("[SSO] Triggering automatic background Google Login redirect");
-      handleGoogleLogin();
+      // Prompt for explicit click instead of firing a popup inside useEffect (UDF-AUD-144)
+      setHasPendingGoogleSso(true);
     }
   }, []);
 
@@ -62,9 +63,10 @@ const EmployeeLoginPage: React.FC<EmployeeLoginPageProps> = ({
         const { auth, functions } = await import('../src/firebase/config');
         const { signInWithCustomToken } = await import('firebase/auth');
 
-        // Call Cloud Function to verify credentials and get a custom token
+        // Call Cloud Function to verify credentials and get a custom token (UDF-AUD-144)
+        const normalizedEmployeeId = employeeId.trim().toUpperCase();
         const employeeLoginFn = httpsCallable(functions, 'employeeLogin');
-        const result = await employeeLoginFn({ employeeId, password });
+        const result = await employeeLoginFn({ employeeId: normalizedEmployeeId, password });
         const { token, employee } = result.data as any;
 
         // LOCK session to prevent AuthContext from racing with onLoginSuccess
@@ -352,7 +354,7 @@ const EmployeeLoginPage: React.FC<EmployeeLoginPageProps> = ({
                     </div>
                     <div>
                       <label className="block text-xs font-medium text-gray-700">Aadhar Number</label>
-                      <input type="text" className="w-full p-2 border rounded text-sm" value={resetDetails.aadhar} onChange={(e) => setResetDetails({ ...resetDetails, aadhar: e.target.value })} required placeholder="Last 4 digits or full" />
+                      <input type="text" className="w-full p-2 border rounded text-sm" value={resetDetails.aadhar} onChange={(e) => setResetDetails({ ...resetDetails, aadhar: e.target.value })} required placeholder="Full 12-digit Aadhaar Number" maxLength={16} />
                     </div>
                     <div>
                       <label className="block text-xs font-medium text-gray-700">Date of Birth</label>
@@ -360,17 +362,38 @@ const EmployeeLoginPage: React.FC<EmployeeLoginPageProps> = ({
                     </div>
                     {resetStatus === 'error' && <p className="text-red-500 text-sm bg-red-50 p-2 rounded">{resetErrorMsg}</p>}
                     <div className="flex gap-2">
-                      <button type="button" onClick={() => setResetStep(1)} className="w-1/3 py-2 bg-gray-200 rounded text-gray-700">Back</button>
-                      <button type="button" onClick={() => {
-                        if (resetDetails.name && resetDetails.mobile && resetDetails.aadhar && resetDetails.dob) {
+                      <button type="button" onClick={() => setResetStep(1)} disabled={resetStatus === 'loading'} className="w-1/3 py-2 bg-gray-200 rounded text-gray-700 disabled:opacity-50">Back</button>
+                      <button
+                        type="button"
+                        disabled={resetStatus === 'loading'}
+                        onClick={async () => {
+                          if (!resetDetails.name.trim() || !resetDetails.mobile.trim() || !resetDetails.aadhar.trim() || !resetDetails.dob) {
+                            setResetErrorMsg('Please fill in all 4 verification fields.');
+                            setResetStatus('error');
+                            return;
+                          }
+                          const cleanAadhaar = resetDetails.aadhar.replace(/\D/g, '');
+                          if (cleanAadhaar.length !== 12) {
+                            setResetErrorMsg('Please enter your complete 12-digit Aadhaar number.');
+                            setResetStatus('error');
+                            return;
+                          }
+                          setResetStatus('loading');
                           setResetErrorMsg('');
-                          setResetStatus('idle');
-                          setResetStep(3);
-                        } else {
-                          setResetErrorMsg('Please fill in all 4 verification fields.');
-                          setResetStatus('error');
-                        }
-                      }} className="w-2/3 py-2 bg-blue-600 text-white rounded hover:bg-blue-700">Verify</button>
+                          try {
+                            const { verifyResetDetails } = await import('../src/services/employeeService');
+                            await verifyResetDetails(resetId.trim().toUpperCase(), resetDetails);
+                            setResetStatus('idle');
+                            setResetStep(3);
+                          } catch (err: any) {
+                            setResetErrorMsg(err?.message || 'Verification failed. Details do not match our records.');
+                            setResetStatus('error');
+                          }
+                        }}
+                        className="w-2/3 py-2 bg-blue-600 text-white rounded hover:bg-blue-700 disabled:bg-blue-300"
+                      >
+                        {resetStatus === 'loading' ? 'Verifying...' : 'Verify'}
+                      </button>
                     </div>
                   </div>
                 )}
@@ -429,9 +452,14 @@ const EmployeeLoginPage: React.FC<EmployeeLoginPageProps> = ({
 
         {/* Primary Google Login */}
         <div className="mt-8 space-y-4">
+          {hasPendingGoogleSso && (
+            <div className="p-3 bg-blue-50 border border-blue-200 rounded-lg text-xs text-blue-800 text-center space-y-2">
+              <p className="font-semibold">Click below to finish signing in with Google:</p>
+            </div>
+          )}
           <button
             type="button"
-            onClick={handleGoogleLogin}
+            onClick={() => { setHasPendingGoogleSso(false); handleGoogleLogin(); }}
             disabled={loading}
             className="w-full flex items-center justify-center px-4 py-2.5 border border-gray-300 shadow-sm text-sm font-semibold rounded-md text-gray-700 bg-white hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-offset-2 focus:ring-blue-500 transition-all cursor-pointer"
           >

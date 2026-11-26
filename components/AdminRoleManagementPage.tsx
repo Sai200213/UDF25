@@ -233,6 +233,7 @@ const PERMISSION_MODULES: PermissionModule[] = [
     name: 'Recruitment & Referral Invites',
     description: 'Manage referral invites, generate candidate onboarding links, and track recruitment metrics.',
     viewPermission: Permission.INVITES_VIEW,
+    scopeAllPermission: Permission.INVITES_VIEW_SCOPE_ALL,
     readOnlyOptions: [
       { key: Permission.INVITES_LOCK_PHONE, label: 'Lock Phone Number Option', explanation: 'Allows locking referral links to specific candidate phone numbers.' },
       { key: Permission.INVITES_SET_EXPIRY, label: 'Set Expiration Option', explanation: 'Allows setting custom expiration days/dates on generated referral links.' },
@@ -256,7 +257,8 @@ const SYSTEM_ADMIN_PERMISSIONS = [
   { key: Permission.MANAGE_ROLES, label: 'Role Manager', explanation: 'Configure roles default permissions and field privacy/visibility rules.' },
   { key: Permission.MANAGE_STAFF, label: 'Staff Accounts Admin', explanation: 'Create, update, suspend, or permanently delete staff accounts.' },
   { key: Permission.MANAGE_WORKFLOWS, label: 'Workflow Configurator', explanation: 'Set approval levels and workflow configurations per module.' },
-  { key: Permission.VIEW_AUDIT_LOGS, label: 'View Audit Logs', explanation: 'Allows browsing the portal-wide system audit logs.' }
+  { key: Permission.VIEW_AUDIT_LOGS, label: 'View Audit Logs', explanation: 'Allows browsing the portal-wide system audit logs.' },
+  { key: Permission.SYSTEM_SYNC_DRIVE_SHEETS, label: 'Google Drive & Sheets Sync', explanation: 'Allows manually triggering Google Drive folder backups and Google Sheets synchronization.' }
 ];
 
 const SYSTEM_ADMIN_MODULE_STUB = {
@@ -724,7 +726,7 @@ const AdminRoleManagementPage: React.FC<AdminRoleManagementPageProps> = ({
         await setDoc(doc(db, 'staff_accounts', updatedUser.id), {
           permissionOverrides: updatedUser.permissionOverrides || {},
           allowedPrefillFieldIds: updatedUser.allowedPrefillFieldIds || []
-        }, { merge: true });
+        }, { mergeFields: ['permissionOverrides', 'allowedPrefillFieldIds'] });
         await refreshStaffClaims(updatedUser.id);
         setStaffUsers(prev => prev.map(s => s.id === updatedUser.id ? updatedUser : s));
         onNotify(`Permission overrides updated for ${updatedUser.name} and saved to server.`, 'success');
@@ -740,13 +742,14 @@ const AdminRoleManagementPage: React.FC<AdminRoleManagementPageProps> = ({
   // User tab filtering logic
   const filteredUsers = staffUsers.filter(user => {
     // Completely hide Super Admins from overrides management list
-    if (user.roleId === 'role-super-admin' || user.id === 'super-admin' || user.username.toLowerCase() === 'superadmin') {
+    if (user.roleId === 'role-super-admin' || user.id === 'super-admin' || (user.username || '').toLowerCase() === 'superadmin') {
       return false;
     }
+    const qLower = userSearchQuery.toLowerCase();
     const queryMatch = 
-      user.name.toLowerCase().includes(userSearchQuery.toLowerCase()) ||
-      user.username.toLowerCase().includes(userSearchQuery.toLowerCase()) ||
-      user.email.toLowerCase().includes(userSearchQuery.toLowerCase());
+      (user.name || '').toLowerCase().includes(qLower) ||
+      (user.username || '').toLowerCase().includes(qLower) ||
+      (user.email || '').toLowerCase().includes(qLower);
     const roleMatch = userRoleFilter === 'ALL' || user.roleId === userRoleFilter;
     return queryMatch && roleMatch;
   });
@@ -1520,7 +1523,7 @@ const AdminRoleManagementPage: React.FC<AdminRoleManagementPageProps> = ({
                                         <button
                                           type="button"
                                           onClick={() => toggleFieldPrivacyForScope(field.id, 'HIDDEN', activeModuleForConfig.moduleId === 'onboarding' ? 'ONBOARDING' : 'DIRECTORY')}
-                                          className={`px-2 py-1 rounded text-[10px] font-bold transition-colors ${isHidden ? 'bg-red-50 text-white shadow-sm' : 'text-gray-400 hover:text-gray-600'}`}
+                                          className={`px-2 py-1 rounded text-[10px] font-bold transition-colors ${isHidden ? 'bg-red-600 text-white shadow-sm' : 'text-gray-400 hover:text-gray-600'}`}
                                           title="Completely Hidden"
                                         >
                                           Hidden

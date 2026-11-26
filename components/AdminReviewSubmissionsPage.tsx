@@ -472,6 +472,8 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
   const [isSavingRecruiter, setIsSavingRecruiter] = useState(false);
   const [isSavingApprovalRecruiter, setIsSavingApprovalRecruiter] = useState(false);
   const [isSubmittingApproval, setIsSubmittingApproval] = useState(false);
+  const [approvalModalNotice, setApprovalModalNotice] = useState<{ type: 'error' | 'success'; message: string } | null>(null);
+  const [detailsModalNotice, setDetailsModalNotice] = useState<{ type: 'error' | 'success'; message: string } | null>(null);
 
   const suggestedNextEmployeeId = useMemo(() => {
     let maxNum = 0;
@@ -621,53 +623,61 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
         .replace(/>/g, '&gt;')
         .replace(/"/g, '&quot;')
         .replace(/'/g, '&#39;');
+    const isFieldHidden = (fieldId: string): boolean =>
+      !isSuperAdmin && userRole?.onboardingFieldVisibility?.[fieldId] === 'HIDDEN';
+    const readPrintedField = (fieldId: string, label: string, altLabel?: string): string => {
+      if (isFieldHidden(fieldId)) return 'Restricted';
+      const val = getFieldValue(sub, fieldId, label) || (altLabel ? getFieldValue(sub, fieldId, altLabel) : '');
+      return esc(val || '');
+    };
     try {
-      const name = esc(getFieldValue(sub, '7debf274-baee-4bac-a137-4b4b46719874', 'Full Name') || '');
-      const phone = esc(getFieldValue(sub, 'eb3617dc-9f1d-475d-a2db-005b6bc2500c', 'Phone Number') || '');
-      const gender = esc(getFieldValue(sub, '5df6fa40-c39f-41a7-9ee7-789a47435ef0', 'Gender') || '');
-      const dob = esc(getFieldValue(sub, '6e570a01-14e0-4e18-b112-97ddc51d0778', 'Date of Birth') || '');
-      const citizenship = esc(getFieldValue(sub, '2fdacb1b-254f-4fc3-923a-53233214124f', 'Citizenship') || '');
-      const bloodGroup = esc(getFieldValue(sub, '2f8c72f5-10f4-4414-bfcd-274fc69592e2', 'Blood Group') || '');
-      const height = esc(getFieldValue(sub, '5ae316e6-2941-4e58-93b8-a6fe5a200e98', 'Height') || '');
-      const marks = esc(getFieldValue(sub, '7386dcfa-e693-4998-a1cb-35a8fa8029de', 'Identity Marks') || '');
-      const maritalStatus = esc(getFieldValue(sub, 'c53d7ba7-58a0-4cf0-8691-8eb7bef7b951', 'Marital Status') || '');
-      const spouseName = esc(getFieldValue(sub, '7db47bc3-e4cc-4984-9687-2d94cad3e632', 'Spouse Name') || '');
+      const name = readPrintedField('7debf274-baee-4bac-a137-4b4b46719874', 'Full Name');
+      const phone = readPrintedField('eb3617dc-9f1d-475d-a2db-005b6bc2500c', 'Phone Number');
+      const gender = readPrintedField('5df6fa40-c39f-41a7-9ee7-789a47435ef0', 'Gender');
+      const dob = readPrintedField('6e570a01-14e0-4e18-b112-97ddc51d0778', 'Date of Birth');
+      const citizenship = readPrintedField('2fdacb1b-254f-4fc3-923a-53233214124f', 'Citizenship');
+      const bloodGroup = readPrintedField('2f8c72f5-10f4-4414-bfcd-274fc69592e2', 'Blood Group');
+      const height = readPrintedField('5ae316e6-2941-4e58-93b8-a6fe5a200e98', 'Height');
+      const marks = readPrintedField('7386dcfa-e693-4998-a1cb-35a8fa8029de', 'Identity Marks');
+      const maritalStatus = readPrintedField('c53d7ba7-58a0-4cf0-8691-8eb7bef7b951', 'Marital Status');
+      const spouseName = readPrintedField('7db47bc3-e4cc-4984-9687-2d94cad3e632', 'Spouse Name');
 
-      const qualification = esc(getFieldValue(sub, '61b19d37-b860-44ef-80e9-d33c3b438655', 'Qualification') || '');
-      const designation = esc(getFieldValue(sub, 'db307195-cf54-4a6e-9056-f3974b050c4d', 'Post of Apply') || getFieldValue(sub, 'db307195-cf54-4a6e-9056-f3974b050c4d', 'Designation') || '');
-      const siteName = esc(getFieldValue(sub, '52ae217b-2602-4337-a1cd-a1f9bd36a4b0', 'Unit or Facility') || '');
-      const subUnit = esc(getFieldValue(sub, '68a2a893-0100-4740-9602-9988452377c8', 'Specific Location / Sub-Unit') || '');
-      const policeCase = esc(getFieldValue(sub, '0c8a587e-08f3-4605-ad33-9ab34eb46d87', 'Any Police Case') || '');
-      const prevHistory = esc(getFieldValue(sub, '4b05d2b6-ff73-4dbe-befa-eba77c8ce1c4', 'Previous Employment History') || '');
-      const experience = esc(getFieldValue(sub, 'd16a6da1-fc29-405e-bbb6-cb186b8f8666', 'Previous Company & Experience') || '');
+      const qualification = readPrintedField('61b19d37-b860-44ef-80e9-d33c3b438655', 'Qualification');
+      const designation = readPrintedField('db307195-cf54-4a6e-9056-f3974b050c4d', 'Post of Apply', 'Designation');
+      const siteName = readPrintedField('52ae217b-2602-4337-a1cd-a1f9bd36a4b0', 'Unit or Facility');
+      const subUnit = readPrintedField('68a2a893-0100-4740-9602-9988452377c8', 'Specific Location / Sub-Unit');
+      const policeCase = readPrintedField('0c8a587e-08f3-4605-ad33-9ab34eb46d87', 'Any Police Case');
+      const prevHistory = readPrintedField('4b05d2b6-ff73-4dbe-befa-eba77c8ce1c4', 'Previous Employment History');
+      const experience = readPrintedField('d16a6da1-fc29-405e-bbb6-cb186b8f8666', 'Previous Company & Experience');
       const recruitedByName = esc((sub as any).recruitedByName || (sub as any).recruitedBy || '');
 
-      const presentAddress = esc(getFieldValue(sub, '8532f460-7bcf-4831-ab62-96375b80e6ab', 'Present Address') || '');
-      const permanentAddress = esc(getFieldValue(sub, '29bae22a-59db-4b1b-bafd-64e8018a0f4e', 'Permanent Address') || '');
+      const presentAddress = readPrintedField('8532f460-7bcf-4831-ab62-96375b80e6ab', 'Present Address');
+      const permanentAddress = readPrintedField('29bae22a-59db-4b1b-bafd-64e8018a0f4e', 'Permanent Address');
 
-      const refName = esc(getFieldValue(sub, '2e1f27bf-94e7-421f-b69c-7e8dfaf0ee13', 'Reference Name') || '');
-      const refRelation = esc(getFieldValue(sub, '13c82880-161a-4fa9-a8b6-0558d5c88c53', 'Reference Relationship') || '');
-      const refAddress = esc(getFieldValue(sub, '7681644c-02f8-4034-b0ce-cc11dfd3dca7', 'Reference Address') || '');
-      const refContact = esc(getFieldValue(sub, 'e1479d43-ed04-4fde-a508-130f43b4f12d', 'Reference Contact No') || '');
+      const refName = readPrintedField('2e1f27bf-94e7-421f-b69c-7e8dfaf0ee13', 'Reference Name');
+      const refRelation = readPrintedField('13c82880-161a-4fa9-a8b6-0558d5c88c53', 'Reference Relationship');
+      const refAddress = readPrintedField('7681644c-02f8-4034-b0ce-cc11dfd3dca7', 'Reference Address');
+      const refContact = readPrintedField('e1479d43-ed04-4fde-a508-130f43b4f12d', 'Reference Contact No');
 
-      const fatherName = esc(getFieldValue(sub, '3f09e364-7875-40a2-9490-41251be20366', "Father's Name") || '');
-      const motherName = esc(getFieldValue(sub, 'c432a45e-c1f0-4e64-8002-1f1dba3bf660', "Mother's Name") || '');
-      const fatherMobile = esc(getFieldValue(sub, '30d78dae-fb7c-4264-a159-c04993d8885c', "Father's Mobile Number") || '');
-      const motherMobile = esc(getFieldValue(sub, '30fab2de-452d-46bf-8079-2f53d322388d', "Mother's Mobile Number") || '');
+      const fatherName = readPrintedField('3f09e364-7875-40a2-9490-41251be20366', "Father's Name");
+      const motherName = readPrintedField('c432a45e-c1f0-4e64-8002-1f1dba3bf660', "Mother's Name");
+      const fatherMobile = readPrintedField('30d78dae-fb7c-4264-a159-c04993d8885c', "Father's Mobile Number");
+      const motherMobile = readPrintedField('30fab2de-452d-46bf-8079-2f53d322388d', "Mother's Mobile Number");
 
-      const aadharNo = esc(getFieldValue(sub, '18855ee9-0d66-41d6-988b-128b776a8c5b', 'Aadhar Card No') || '');
-      const panNo = esc(getFieldValue(sub, 'da8edb18-4bed-41ca-8233-2280b97dac8d', 'PAN Card No') || '');
-      const uanNo = esc(getFieldValue(sub, 'f6665f3e-98f4-4d92-8b53-adcaa1993bbe', 'UAN No or EPFO') || '');
-      const esicNo = esc(getFieldValue(sub, '41e3505e-15fb-4067-9c6a-2c690e736fab', 'ESIC No') || '');
-      const pvcStatus = esc(getFieldValue(sub, '1052957c-a885-494e-af2c-ae1af5c5cc8e', 'PVC (Police Verification Certificate)') || '');
-      const pvcNumber = esc(getFieldValue(sub, '791bdd86-20c2-4097-bcc1-c85e8f649961', 'PVC Number (If YES)') || '');
+      const aadharNo = readPrintedField('18855ee9-0d66-41d6-988b-128b776a8c5b', 'Aadhar Card No');
+      const panNo = readPrintedField('da8edb18-4bed-41ca-8233-2280b97dac8d', 'PAN Card No');
+      const uanNo = readPrintedField('f6665f3e-98f4-4d92-8b53-adcaa1993bbe', 'UAN No or EPFO');
+      const esicNo = readPrintedField('41e3505e-15fb-4067-9c6a-2c690e736fab', 'ESIC No');
+      const pvcStatus = readPrintedField('1052957c-a885-494e-af2c-ae1af5c5cc8e', 'PVC (Police Verification Certificate)');
+      const pvcNumber = readPrintedField('791bdd86-20c2-4097-bcc1-c85e8f649961', 'PVC Number (If YES)');
 
-      const bankName = esc(getFieldValue(sub, '1a35eaa7-d302-4e49-8649-e85cab8b3b77', 'Bank Name') || '');
-      const accountNo = esc(getFieldValue(sub, '3519c111-aaa6-4fe0-8d83-d03dd7612e28', 'Account No') || '');
-      const ifscCode = esc(getFieldValue(sub, '86854000-7727-40bb-9932-09e28e443ad8', 'IFSC Code') || '');
-      const branchName = esc(getFieldValue(sub, '6fe166fc-29a3-41ea-a19f-a498b48089b9', 'Branch Name') || '');
+      const bankName = readPrintedField('1a35eaa7-d302-4e49-8649-e85cab8b3b77', 'Bank Name');
+      const accountNo = readPrintedField('3519c111-aaa6-4fe0-8d83-d03dd7612e28', 'Account No');
+      const ifscCode = readPrintedField('86854000-7727-40bb-9932-09e28e443ad8', 'IFSC Code');
+      const branchName = readPrintedField('6fe166fc-29a3-41ea-a19f-a498b48089b9', 'Branch Name');
 
-      const photoVal = getFieldValue(sub, '7fbd2b8f-62b5-402d-a1dd-262531fa00af', 'Passport Size Photo');
+      const photoHidden = isFieldHidden('7fbd2b8f-62b5-402d-a1dd-262531fa00af');
+      const photoVal = photoHidden ? null : getFieldValue(sub, '7fbd2b8f-62b5-402d-a1dd-262531fa00af', 'Passport Size Photo');
       let photoPath = typeof photoVal === 'object' && photoVal !== null && 'storagePath' in photoVal
         ? photoVal.storagePath
         : (typeof photoVal === 'string' ? photoVal : '');
@@ -686,7 +696,7 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
 
       const printWindow = window.open('', '_blank', 'width=800,height=1000');
       if (!printWindow) {
-        alert("Please allow popups to print biodata.");
+        setDetailsModalNotice({ type: 'error', message: "Please allow popups to print biodata." });
         return;
       }
       try {
@@ -1034,7 +1044,7 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
       printWindow.document.close();
     } catch (err) {
       console.error("Print Error:", err);
-      alert("Failed to build printable page.");
+      setDetailsModalNotice({ type: 'error', message: "Failed to build printable page." });
     } finally {
       setIsPrinting(false);
     }
@@ -1423,6 +1433,7 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
   };
 
   const renderDuplicateAlertBanner = (sub: SubmittedFormData | null) => {
+    if (!sub) return null;
     const dup = getEffectiveDuplicateCheck(sub);
     if (!dup || !dup.isDuplicate || !dup.matches || dup.matches.length === 0) return null;
 
@@ -1512,6 +1523,8 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
 
   const handleConfirmApproval = async () => {
     if (!approvalTargetSubmission || isSubmittingApproval) return;
+    setApprovalModalNotice(null);
+    setEmployeeIdError('');
     setIsSubmittingApproval(true);
 
     try {
@@ -1525,12 +1538,11 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
 
         // 1. HARD BLOCK ON ACTIVE EMPLOYEE OR DUPLICATE SUBMISSION
         if (effectiveDup?.isDuplicate && blockingMatches.length > 0) {
-          const conflictDetails = blockingMatches.map((m, i) => `${i + 1}. ${m.matchedField}: "${m.matchedValue}" (${m.matchType === 'EXISTING_ACTIVE_EMPLOYEE' ? `Active Emp: ${m.matchedName || m.matchedId}` : `Submission: ${m.submissionId || 'Earlier App'}, Status: ${m.submissionStatus || 'Pending'}`}, Site: ${m.matchedSite || 'N/A'})`).join('\n');
-          alert(
-            `❌ CANNOT APPROVE / ASSIGN ID: DUPLICATE CONFLICTS DETECTED!\n\n` +
-            `Conflicting application records found:\n${conflictDetails}\n\n` +
-            `Strict Security Rule: Final approval and Employee ID assignment are strictly blocked for duplicate submissions.\n\nPlease reject or resolve the duplicate submission before proceeding.`
-          );
+          const conflictDetails = blockingMatches.map((m, i) => `${i + 1}. ${m.matchedField}: "${m.matchedValue}" (${m.matchType === 'EXISTING_ACTIVE_EMPLOYEE' ? `Active Emp: ${m.matchedName || m.matchedId}` : `Submission: ${m.submissionId || 'Earlier App'}, Status: ${m.submissionStatus || 'Pending'}`}, Site: ${m.matchedSite || 'N/A'})`).join(' | ');
+          setApprovalModalNotice({
+            type: 'error',
+            message: `Cannot approve or assign ID due to duplicate conflicts (${conflictDetails}). Please reject or resolve the conflicting record first.`
+          });
           return;
         }
 
@@ -1560,11 +1572,10 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
       } else if (customEmployeeId.trim()) {
         const effectiveDup = getEffectiveDuplicateCheck(approvalTargetSubmission);
         if (effectiveDup?.isDuplicate && effectiveDup.matchType === 'DUPLICATE_SUBMISSION') {
-          alert(
-            `❌ CANNOT ASSIGN ID: DUPLICATE SUBMISSION DETECTED!\n\n` +
-            `Another submission (${effectiveDup.submissionId}) matches this applicant's ${effectiveDup.matchedField} (${effectiveDup.matchedValue}).\n\n` +
-            `Employee ID assignment is blocked for duplicate submissions.`
-          );
+          setApprovalModalNotice({
+            type: 'error',
+            message: `Cannot assign ID: submission (${effectiveDup.submissionId}) matches this applicant's ${effectiveDup.matchedField} (${effectiveDup.matchedValue}).`
+          });
           return;
         }
         if (!EMPLOYEE_ID_REGEX.test(customEmployeeId.trim())) {
@@ -1574,7 +1585,10 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
       }
 
       if (isFinal && profileCompletionOption === 'INCOMPLETE' && selectedPendingFields.length === 0) {
-        alert("⚠️ You selected 'Incomplete Profile', but no pending fields are selected.\n\nPlease select at least one field requiring completion/correction, or switch the status to 'Complete Profile'.");
+        setApprovalModalNotice({
+          type: 'error',
+          message: "You selected 'Incomplete Profile', but no pending fields are selected. Select at least one field or switch to 'Complete Profile'."
+        });
         return;
       }
 
@@ -1606,8 +1620,8 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
       ));
       setIsApprovalModalOpen(false);
 
-      // Auto-trigger Google Form sync in background if not already synced
-      if ((approvalTargetSubmission as any).googleFormSyncStatus !== 'synced') {
+      // Auto-trigger Google Form sync in background if caller holds sync permission and record is not already synced
+      if ((effectiveIsSuperAdmin || hasPermission(Permission.SYSTEM_SYNC_DRIVE_SHEETS)) && (approvalTargetSubmission as any).googleFormSyncStatus !== 'synced') {
         import('../src/services/employeeService').then(({ syncSubmissionToGoogleForm }) => {
           syncSubmissionToGoogleForm(approvalTargetSubmission.id).catch(err => {
             console.warn('[AUTO_SYNC] Form sync on approval failed:', err);
@@ -1616,7 +1630,7 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
       }
     } catch (err: any) {
       console.error("Approval error:", err);
-      alert(`Approval failed: ${err.message || 'Permission denied or network error'}`);
+      setApprovalModalNotice({ type: 'error', message: `Approval failed: ${err.message || 'Permission denied or network error'}` });
     } finally {
       setIsSubmittingApproval(false);
     }
@@ -1624,8 +1638,9 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
 
   const handleReject = async () => {
     if (!approvalTargetSubmission || isSubmittingApproval) return;
+    setApprovalModalNotice(null);
     if (!adminComments.trim()) {
-      alert("Please provide a reason for rejection in the comments.");
+      setApprovalModalNotice({ type: 'error', message: "Please provide a reason for rejection in the comments." });
       return;
     }
     setIsSubmittingApproval(true);
@@ -1634,7 +1649,7 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
       setIsApprovalModalOpen(false);
     } catch (err: any) {
       console.error("Rejection error:", err);
-      alert(`Rejection failed: ${err.message || 'Permission denied or network error'}`);
+      setApprovalModalNotice({ type: 'error', message: `Rejection failed: ${err.message || 'Permission denied or network error'}` });
     } finally {
       setIsSubmittingApproval(false);
     }
@@ -1642,6 +1657,7 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
 
   const handleRevert = async (targetLevel?: number) => {
     if (!approvalTargetSubmission || !onRevert) return;
+    setApprovalModalNotice(null);
     const siteName = String(approvalTargetSubmission.data?.['52ae217b-2602-4337-a1cd-a1f9bd36a4b0'] || '');
     const site = sites?.find(s => s.name === siteName || s.id === siteName);
     const effectiveLevel = getEffectiveApprovalLevel(approvalTargetSubmission.currentLevel, site, config, staffUsers, allRoles);
@@ -1649,7 +1665,7 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
     const levelToRevert = targetLevel !== undefined ? targetLevel : (isSuperAdmin ? revertTargetLevel : (effectiveLevel - 1));
 
     if (levelToRevert < 1) {
-      alert("Cannot revert below Level 1.");
+      setApprovalModalNotice({ type: 'error', message: "Cannot revert below Level 1." });
       return;
     }
 
@@ -1661,13 +1677,14 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
         setAdminComments('');
         loadMoreData(true);
       } catch (err: any) {
-        alert(`Revert Failed: ${err.message}`);
+        setApprovalModalNotice({ type: 'error', message: `Revert Failed: ${err.message}` });
       }
     }
   };
 
   const handleSaveEditedComment = async (index: number) => {
     if (!onUpdateComment || !approvalTargetSubmission) return;
+    setApprovalModalNotice(null);
     try {
       await onUpdateComment(approvalTargetSubmission.id, index, editingCommentValue);
       // Update local state so it reflects immediately
@@ -1679,7 +1696,7 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
       });
       setEditingHistoryIndex(null);
     } catch (err: any) {
-      alert(`Failed to save comment: ${err.message}`);
+      setApprovalModalNotice({ type: 'error', message: `Failed to save comment: ${err.message}` });
     }
   };
 
@@ -1840,7 +1857,7 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
               </Button>
             ))}
 
-            {userRole?.name.toLowerCase().includes('field officer') && (
+            {!effectiveIsSuperAdmin && !hasViewScopeAll && effectiveAllowedSiteIds.length > 0 && (
               <div className="bg-blue-50 border border-blue-200 text-blue-700 px-3 py-1.5 rounded-md text-xs font-bold flex items-center">
                 <Shield size={14} className="mr-2" /> Showing Assigned Sites Only
               </div>
@@ -2042,7 +2059,7 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
       {isApprovalModalOpen && approvalTargetSubmission && (
         <Modal
           isOpen={isApprovalModalOpen}
-          onClose={() => setIsApprovalModalOpen(false)}
+          onClose={() => { setApprovalModalNotice(null); setIsApprovalModalOpen(false); }}
           title={(() => {
             const siteName = String(approvalTargetSubmission.data?.['52ae217b-2602-4337-a1cd-a1f9bd36a4b0'] || '');
             const site = sites?.find(s => s.name === siteName || s.id === siteName);
@@ -2052,6 +2069,16 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
           size="lg"
         >
           <div className="space-y-5 max-h-[60vh] overflow-y-auto pr-2">
+            {approvalModalNotice && (
+              <div className={`p-3 rounded-lg border text-xs font-semibold flex items-start justify-between gap-2 ${
+                approvalModalNotice.type === 'error'
+                  ? 'bg-red-50 border-red-200 text-red-700'
+                  : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+              }`}>
+                <span>{approvalModalNotice.message}</span>
+                <button type="button" onClick={() => setApprovalModalNotice(null)} className="font-bold opacity-70 hover:opacity-100">✕</button>
+              </div>
+            )}
             {isSuperAdmin && approvalTargetSubmission.status === SubmissionStatus.PENDING_REVIEW && (
               <div className="flex items-center text-xs text-amber-600 bg-amber-50 p-2 rounded mb-2">
                 <Zap size={14} className="mr-1 text-blue-400" />
@@ -2378,9 +2405,9 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
                                   inviteId: recPayload.id ? sub.inviteId : undefined
                                 } as any : sub));
 
-                                alert("Recruiter attribution updated and saved successfully!");
+                                setApprovalModalNotice({ type: 'success', message: "Recruiter attribution updated and saved successfully!" });
                               } catch (err: any) {
-                                alert("Failed to save recruiter: " + err.message);
+                                setApprovalModalNotice({ type: 'error', message: "Failed to save recruiter: " + err.message });
                               } finally {
                                 setIsSavingApprovalRecruiter(false);
                               }
@@ -2753,7 +2780,10 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
                               return (
                                 <Button
                                   variant="secondary"
-                                  onClick={() => alert(`🚫 FINAL APPROVAL BLOCKED: DUPLICATE CONFLICTS DETECTED!\n\nThis applicant conflicts with existing records on ${blockingMatches.length} field(s):\n\n${conflictList}\n\nStrict Policy: Employee ID assignment and final onboarding are strictly blocked until conflicting records are resolved or rejected.`)}
+                                  onClick={() => setApprovalModalNotice({
+                                    type: 'error',
+                                    message: `Final approval blocked (${blockingMatches.length} duplicate conflict${blockingMatches.length > 1 ? 's' : ''}): Resolve or reject conflicting records first.`
+                                  })}
                                   className="bg-red-100 text-red-700 border-red-300 hover:bg-red-200 font-bold"
                                 >
                                   <ShieldAlert size={14} className="mr-1 text-red-600" />
@@ -2784,9 +2814,19 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
       )}
 
       {isDetailsModalOpen && selectedSubmissionForDetails && (
-        <Modal isOpen={isDetailsModalOpen} onClose={() => setIsDetailsModalOpen(false)} title="Submission Record" size="lg">
+        <Modal isOpen={isDetailsModalOpen} onClose={() => { setDetailsModalNotice(null); setIsDetailsModalOpen(false); }} title="Submission Record" size="lg">
           {/* ... existing details content ... */}
           <div className="space-y-4 max-h-[70vh] overflow-y-auto pr-2">
+            {detailsModalNotice && (
+              <div className={`p-3 rounded-lg border text-xs font-semibold flex items-start justify-between gap-2 ${
+                detailsModalNotice.type === 'error'
+                  ? 'bg-red-50 border-red-200 text-red-700'
+                  : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+              }`}>
+                <span>{detailsModalNotice.message}</span>
+                <button type="button" onClick={() => setDetailsModalNotice(null)} className="font-bold opacity-70 hover:opacity-100">✕</button>
+              </div>
+            )}
             {/* Duplicate / Rehire Alert Banner */}
             {renderDuplicateAlertBanner(selectedSubmissionForDetails)}
 
@@ -2824,8 +2864,8 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
               );
             })()}
 
-            {/* Sync Status Banner (Super Admin Only for Drive) */}
-            {effectiveIsSuperAdmin && (
+            {/* Sync Status Banner (Requires SYSTEM_SYNC_DRIVE_SHEETS permission or SuperAdmin) */}
+            {(effectiveIsSuperAdmin || hasPermission(Permission.SYSTEM_SYNC_DRIVE_SHEETS)) && (
               <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200 flex flex-col sm:flex-row gap-3 items-center justify-between shadow-sm">
                 <div className="flex items-center gap-4">
                   <div>
@@ -2883,13 +2923,13 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
                         const { syncSubmissionToGoogleForm } = await import('../src/services/employeeService');
                         const res = await syncSubmissionToGoogleForm(selectedSubmissionForDetails.id);
                         if (res.success) {
-                          alert("Google Form synced successfully!");
+                          setDetailsModalNotice({ type: 'success', message: "Google Form synced successfully!" });
                           setSelectedSubmissionForDetails(prev => prev ? { ...prev, googleFormSyncStatus: 'synced' as any } : null);
                         } else {
-                          alert(`Sync failed: ${res.error}`);
+                          setDetailsModalNotice({ type: 'error', message: `Sync failed: ${res.error}` });
                         }
                       } catch (e: any) {
-                        alert(`Error: ${e.message}`);
+                        setDetailsModalNotice({ type: 'error', message: `Error: ${e.message}` });
                       } finally {
                         setIsFormSyncing(false);
                       }
@@ -2911,10 +2951,10 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
                       try {
                         const { syncDriveFolder } = await import('../src/services/employeeService');
                         await syncDriveFolder(selectedSubmissionForDetails.id);
-                        alert("Drive backup completed successfully!");
+                        setDetailsModalNotice({ type: 'success', message: "Drive backup completed successfully!" });
                         setSelectedSubmissionForDetails(prev => prev ? { ...prev, driveBackupStatus: 'completed' as any } : null);
                       } catch (e: any) {
-                        alert(`Drive Backup Error: ${e.message}`);
+                        setDetailsModalNotice({ type: 'error', message: `Drive Backup Error: ${e.message}` });
                       } finally {
                         setIsDriveSyncing(false);
                       }
@@ -3058,9 +3098,9 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
                             } as any : sub));
 
                             setIsEditingDetailsRecruiter(false);
-                            alert("Recruiter attribution updated successfully!");
+                            setDetailsModalNotice({ type: 'success', message: "Recruiter attribution updated successfully!" });
                           } catch (err: any) {
-                            alert("Failed to update recruiter: " + err.message);
+                            setDetailsModalNotice({ type: 'error', message: "Failed to update recruiter: " + err.message });
                           } finally {
                             setIsSavingRecruiter(false);
                           }
@@ -3119,14 +3159,14 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
       {isBiodataModalOpen && selectedSubmissionForDetails && (
         <Modal
           isOpen={isBiodataModalOpen}
-          onClose={() => setIsBiodataModalOpen(false)}
+          onClose={() => { setDetailsModalNotice(null); setIsBiodataModalOpen(false); }}
           title="Employee Biodata Form"
           size="xl"
           footer={
             <div className="flex justify-between items-center w-full">
               <span className="text-xs text-gray-400 italic">This is an on-screen preview. Click "Print Biodata" to output to paper/PDF.</span>
               <div className="flex space-x-2">
-                <Button variant="secondary" onClick={() => setIsBiodataModalOpen(false)}>Close</Button>
+                <Button variant="secondary" onClick={() => { setDetailsModalNotice(null); setIsBiodataModalOpen(false); }}>Close</Button>
                 <Button
                   variant="primary"
                   onClick={handlePrintBiodata}
@@ -3141,51 +3181,58 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
         >
           {(() => {
             const sub = selectedSubmissionForDetails;
-            const name = String(getFieldValue(sub, '7debf274-baee-4bac-a137-4b4b46719874', 'Full Name') || '');
-            const phone = String(getFieldValue(sub, 'eb3617dc-9f1d-475d-a2db-005b6bc2500c', 'Phone Number') || '');
-            const gender = String(getFieldValue(sub, '5df6fa40-c39f-41a7-9ee7-789a47435ef0', 'Gender') || '');
-            const dob = String(getFieldValue(sub, '6e570a01-14e0-4e18-b112-97ddc51d0778', 'Date of Birth') || '');
-            const citizenship = String(getFieldValue(sub, '2fdacb1b-254f-4fc3-923a-53233214124f', 'Citizenship') || '');
-            const bloodGroup = String(getFieldValue(sub, '2f8c72f5-10f4-4414-bfcd-274fc69592e2', 'Blood Group') || '');
-            const height = String(getFieldValue(sub, '5ae316e6-2941-4e58-93b8-a6fe5a200e98', 'Height') || '');
-            const marks = String(getFieldValue(sub, '7386dcfa-e693-4998-a1cb-35a8fa8029de', 'Identity Marks') || '');
-            const maritalStatus = String(getFieldValue(sub, 'c53d7ba7-58a0-4cf0-8691-8eb7bef7b951', 'Marital Status') || '');
-            const spouseName = String(getFieldValue(sub, '7db47bc3-e4cc-4984-9687-2d94cad3e632', 'Spouse Name') || '');
+            const isFieldHidden = (fieldId: string) =>
+              !effectiveIsSuperAdmin && userRole?.onboardingFieldVisibility?.[fieldId] === 'HIDDEN';
+            const readBiodataField = (fieldId: string, label: string, altLabel?: string) => {
+              if (isFieldHidden(fieldId)) return 'Restricted';
+              return String(getFieldValue(sub, fieldId, label) || (altLabel ? getFieldValue(sub, fieldId, altLabel) : '') || '');
+            };
+            const name = readBiodataField('7debf274-baee-4bac-a137-4b4b46719874', 'Full Name');
+            const phone = readBiodataField('eb3617dc-9f1d-475d-a2db-005b6bc2500c', 'Phone Number');
+            const gender = readBiodataField('5df6fa40-c39f-41a7-9ee7-789a47435ef0', 'Gender');
+            const dob = readBiodataField('6e570a01-14e0-4e18-b112-97ddc51d0778', 'Date of Birth');
+            const citizenship = readBiodataField('2fdacb1b-254f-4fc3-923a-53233214124f', 'Citizenship');
+            const bloodGroup = readBiodataField('2f8c72f5-10f4-4414-bfcd-274fc69592e2', 'Blood Group');
+            const height = readBiodataField('5ae316e6-2941-4e58-93b8-a6fe5a200e98', 'Height');
+            const marks = readBiodataField('7386dcfa-e693-4998-a1cb-35a8fa8029de', 'Identity Marks');
+            const maritalStatus = readBiodataField('c53d7ba7-58a0-4cf0-8691-8eb7bef7b951', 'Marital Status');
+            const spouseName = readBiodataField('7db47bc3-e4cc-4984-9687-2d94cad3e632', 'Spouse Name');
 
-            const qualification = String(getFieldValue(sub, '61b19d37-b860-44ef-80e9-d33c3b438655', 'Qualification') || '');
-            const designation = String(getFieldValue(sub, 'db307195-cf54-4a6e-9056-f3974b050c4d', 'Post of Apply') || getFieldValue(sub, 'db307195-cf54-4a6e-9056-f3974b050c4d', 'Designation') || '');
-            const siteName = String(getFieldValue(sub, '52ae217b-2602-4337-a1cd-a1f9bd36a4b0', 'Unit or Facility') || '');
-            const subUnit = String(getFieldValue(sub, '68a2a893-0100-4740-9602-9988452377c8', 'Specific Location / Sub-Unit') || '');
-            const policeCase = String(getFieldValue(sub, '0c8a587e-08f3-4605-ad33-9ab34eb46d87', 'Any Police Case') || '');
-            const prevHistory = String(getFieldValue(sub, '4b05d2b6-ff73-4dbe-befa-eba77c8ce1c4', 'Previous Employment History') || '');
-            const experience = String(getFieldValue(sub, 'd16a6da1-fc29-405e-bbb6-cb186b8f8666', 'Previous Company & Experience') || '');
+            const qualification = readBiodataField('61b19d37-b860-44ef-80e9-d33c3b438655', 'Qualification');
+            const designation = readBiodataField('db307195-cf54-4a6e-9056-f3974b050c4d', 'Post of Apply', 'Designation');
+            const siteName = readBiodataField('52ae217b-2602-4337-a1cd-a1f9bd36a4b0', 'Unit or Facility');
+            const subUnit = readBiodataField('68a2a893-0100-4740-9602-9988452377c8', 'Specific Location / Sub-Unit');
+            const policeCase = readBiodataField('0c8a587e-08f3-4605-ad33-9ab34eb46d87', 'Any Police Case');
+            const prevHistory = readBiodataField('4b05d2b6-ff73-4dbe-befa-eba77c8ce1c4', 'Previous Employment History');
+            const experience = readBiodataField('d16a6da1-fc29-405e-bbb6-cb186b8f8666', 'Previous Company & Experience');
 
-            const presentAddress = String(getFieldValue(sub, '8532f460-7bcf-4831-ab62-96375b80e6ab', 'Present Address') || '');
-            const permanentAddress = String(getFieldValue(sub, '29bae22a-59db-4b1b-bafd-64e8018a0f4e', 'Permanent Address') || '');
+            const presentAddress = readBiodataField('8532f460-7bcf-4831-ab62-96375b80e6ab', 'Present Address');
+            const permanentAddress = readBiodataField('29bae22a-59db-4b1b-bafd-64e8018a0f4e', 'Permanent Address');
 
-            const refName = String(getFieldValue(sub, '2e1f27bf-94e7-421f-b69c-7e8dfaf0ee13', 'Reference Name') || '');
-            const refRelation = String(getFieldValue(sub, '13c82880-161a-4fa9-a8b6-0558d5c88c53', 'Reference Relationship') || '');
-            const refAddress = String(getFieldValue(sub, '7681644c-02f8-4034-b0ce-cc11dfd3dca7', 'Reference Address') || '');
-            const refContact = String(getFieldValue(sub, 'e1479d43-ed04-4fde-a508-130f43b4f12d', 'Reference Contact No') || '');
+            const refName = readBiodataField('2e1f27bf-94e7-421f-b69c-7e8dfaf0ee13', 'Reference Name');
+            const refRelation = readBiodataField('13c82880-161a-4fa9-a8b6-0558d5c88c53', 'Reference Relationship');
+            const refAddress = readBiodataField('7681644c-02f8-4034-b0ce-cc11dfd3dca7', 'Reference Address');
+            const refContact = readBiodataField('e1479d43-ed04-4fde-a508-130f43b4f12d', 'Reference Contact No');
 
-            const fatherName = String(getFieldValue(sub, '3f09e364-7875-40a2-9490-41251be20366', "Father's Name") || '');
-            const motherName = String(getFieldValue(sub, 'c432a45e-c1f0-4e64-8002-1f1dba3bf660', "Mother's Name") || '');
-            const fatherMobile = String(getFieldValue(sub, '30d78dae-fb7c-4264-a159-c04993d8885c', "Father's Mobile Number") || '');
-            const motherMobile = String(getFieldValue(sub, '30fab2de-452d-46bf-8079-2f53d322388d', "Mother's Mobile Number") || '');
+            const fatherName = readBiodataField('3f09e364-7875-40a2-9490-41251be20366', "Father's Name");
+            const motherName = readBiodataField('c432a45e-c1f0-4e64-8002-1f1dba3bf660', "Mother's Name");
+            const fatherMobile = readBiodataField('30d78dae-fb7c-4264-a159-c04993d8885c', "Father's Mobile Number");
+            const motherMobile = readBiodataField('30fab2de-452d-46bf-8079-2f53d322388d', "Mother's Mobile Number");
 
-            const aadharNo = String(getFieldValue(sub, '18855ee9-0d66-41d6-988b-128b776a8c5b', 'Aadhar Card No') || '');
-            const panNo = String(getFieldValue(sub, 'da8edb18-4bed-41ca-8233-2280b97dac8d', 'PAN Card No') || '');
-            const uanNo = String(getFieldValue(sub, 'f6665f3e-98f4-4d92-8b53-adcaa1993bbe', 'UAN No or EPFO') || '');
-            const esicNo = String(getFieldValue(sub, '41e3505e-15fb-4067-9c6a-2c690e736fab', 'ESIC No') || '');
-            const pvcStatus = String(getFieldValue(sub, '1052957c-a885-494e-af2c-ae1af5c5cc8e', 'PVC (Police Verification Certificate)') || '');
-            const pvcNumber = String(getFieldValue(sub, '791bdd86-20c2-4097-bcc1-c85e8f649961', 'PVC Number (If YES)') || '');
+            const aadharNo = readBiodataField('18855ee9-0d66-41d6-988b-128b776a8c5b', 'Aadhar Card No');
+            const panNo = readBiodataField('da8edb18-4bed-41ca-8233-2280b97dac8d', 'PAN Card No');
+            const uanNo = readBiodataField('f6665f3e-98f4-4d92-8b53-adcaa1993bbe', 'UAN No or EPFO');
+            const esicNo = readBiodataField('41e3505e-15fb-4067-9c6a-2c690e736fab', 'ESIC No');
+            const pvcStatus = readBiodataField('1052957c-a885-494e-af2c-ae1af5c5cc8e', 'PVC (Police Verification Certificate)');
+            const pvcNumber = readBiodataField('791bdd86-20c2-4097-bcc1-c85e8f649961', 'PVC Number (If YES)');
 
-            const bankName = String(getFieldValue(sub, '1a35eaa7-d302-4e49-8649-e85cab8b3b77', 'Bank Name') || '');
-            const accountNo = String(getFieldValue(sub, '3519c111-aaa6-4fe0-8d83-d03dd7612e28', 'Account No') || '');
-            const ifscCode = String(getFieldValue(sub, '86854000-7727-40bb-9932-09e28e443ad8', 'IFSC Code') || '');
-            const branchName = String(getFieldValue(sub, '6fe166fc-29a3-41ea-a19f-a498b48089b9', 'Branch Name') || '');
+            const bankName = readBiodataField('1a35eaa7-d302-4e49-8649-e85cab8b3b77', 'Bank Name');
+            const accountNo = readBiodataField('3519c111-aaa6-4fe0-8d83-d03dd7612e28', 'Account No');
+            const ifscCode = readBiodataField('86854000-7727-40bb-9932-09e28e443ad8', 'IFSC Code');
+            const branchName = readBiodataField('6fe166fc-29a3-41ea-a19f-a498b48089b9', 'Branch Name');
 
-            const photoVal = getFieldValue(sub, '7fbd2b8f-62b5-402d-a1dd-262531fa00af', 'Passport Size Photo');
+            const photoHidden = isFieldHidden('7fbd2b8f-62b5-402d-a1dd-262531fa00af');
+            const photoVal = photoHidden ? null : getFieldValue(sub, '7fbd2b8f-62b5-402d-a1dd-262531fa00af', 'Passport Size Photo');
             let photoPath = typeof photoVal === 'object' && photoVal !== null && 'storagePath' in photoVal
               ? photoVal.storagePath
               : (typeof photoVal === 'string' ? photoVal : '');
@@ -3196,8 +3243,18 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
 
             return (
               <div className="bg-slate-100 p-6 -m-6 max-h-[70vh] overflow-y-auto">
-                {/* Sync Status Banner (Super Admin Only for Drive) */}
-                {effectiveIsSuperAdmin && (
+                {detailsModalNotice && (
+                  <div className={`max-w-3xl mx-auto p-3 mb-4 rounded-lg border text-xs font-semibold flex items-start justify-between gap-2 ${
+                    detailsModalNotice.type === 'error'
+                      ? 'bg-red-50 border-red-200 text-red-700'
+                      : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                  }`}>
+                    <span>{detailsModalNotice.message}</span>
+                    <button type="button" onClick={() => setDetailsModalNotice(null)} className="font-bold opacity-70 hover:opacity-100">✕</button>
+                  </div>
+                )}
+                {/* Sync Status Banner (Requires SYSTEM_SYNC_DRIVE_SHEETS permission or SuperAdmin) */}
+                {(effectiveIsSuperAdmin || hasPermission(Permission.SYSTEM_SYNC_DRIVE_SHEETS)) && (
                   <div className="bg-white max-w-3xl mx-auto p-4 mb-4 rounded-xl border border-gray-200 shadow-sm flex flex-col sm:flex-row gap-3 items-center justify-between">
                     <div className="flex items-center gap-4">
                       <div>
@@ -3237,13 +3294,13 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
                             const { syncSubmissionToGoogleForm } = await import('../src/services/employeeService');
                             const res = await syncSubmissionToGoogleForm(sub.id);
                             if (res.success) {
-                              alert("Google Form synced successfully!");
+                              setDetailsModalNotice({ type: 'success', message: "Google Form synced successfully!" });
                               setSelectedSubmissionForDetails(prev => prev ? { ...prev, googleFormSyncStatus: 'synced' as any } : null);
                             } else {
-                              alert(`Sync failed: ${res.error}`);
+                              setDetailsModalNotice({ type: 'error', message: `Sync failed: ${res.error}` });
                             }
                           } catch (e: any) {
-                            alert(`Error: ${e.message}`);
+                            setDetailsModalNotice({ type: 'error', message: `Error: ${e.message}` });
                           }
                         }}
                       >
@@ -3257,10 +3314,10 @@ const AdminReviewSubmissionsPage: React.FC<AdminReviewSubmissionsPageProps> = ({
                           try {
                             const { syncDriveFolder } = await import('../src/services/employeeService');
                             await syncDriveFolder(sub.id);
-                            alert("Drive backup completed successfully!");
+                            setDetailsModalNotice({ type: 'success', message: "Drive backup completed successfully!" });
                             setSelectedSubmissionForDetails(prev => prev ? { ...prev, driveBackupStatus: 'completed' as any } : null);
                           } catch (e: any) {
-                            alert(`Drive Backup Error: ${e.message}`);
+                            setDetailsModalNotice({ type: 'error', message: `Drive Backup Error: ${e.message}` });
                           }
                         }}
                       >

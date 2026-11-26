@@ -121,6 +121,7 @@ const AdminLegacySystemsPage: React.FC<AdminLegacySystemsPageProps> = ({ logActi
     const [showClearConfirm, setShowClearConfirm] = useState(false);
     const [editingImport, setEditingImport] = useState<LegacyImportedEmployee | null>(null);
     const [editFormData, setEditFormData] = useState<Record<string, string>>({});
+    const [editError, setEditError] = useState<string | null>(null);
 
     // Subscribe to live data
     useEffect(() => {
@@ -169,8 +170,25 @@ const AdminLegacySystemsPage: React.FC<AdminLegacySystemsPageProps> = ({ logActi
         setUploadResult(null);
 
         try {
-            const text = await file.text();
-            const parsed = parseCSV(text);
+            let parsed: Record<string, string>[] = [];
+            const lowerName = file.name.toLowerCase();
+            if (lowerName.endsWith('.xlsx') || lowerName.endsWith('.xls')) {
+                const XLSX = await import('xlsx');
+                const buf = await file.arrayBuffer();
+                const wb = XLSX.read(buf, { type: 'array' });
+                const firstSheet = wb.SheetNames[0];
+                if (firstSheet) {
+                    const sheetRows = XLSX.utils.sheet_to_json<Record<string, any>>(wb.Sheets[firstSheet], { raw: false, defval: '' });
+                    parsed = sheetRows.map(r => {
+                        const normalized: Record<string, string> = {};
+                        Object.keys(r || {}).forEach(k => { normalized[k] = String(r[k] ?? '').trim(); });
+                        return normalized;
+                    });
+                }
+            } else {
+                const text = await file.text();
+                parsed = parseCSV(text);
+            }
 
             if (parsed.length === 0) {
                 setUploadResult({ success: 0, errors: ['No valid data rows found in the file. Ensure a header row exists.'] });
@@ -178,17 +196,26 @@ const AdminLegacySystemsPage: React.FC<AdminLegacySystemsPageProps> = ({ logActi
                 return;
             }
 
-            // Map CSV rows to LegacyImportedEmployee
-            const rows: LegacyImportedEmployee[] = parsed.map(row => {
+            // Collect per-row validation errors BEFORE filtering invalid rows (UDF-AUD-134)
+            const errors: string[] = [];
+            const validRows: LegacyImportedEmployee[] = [];
+            parsed.forEach((row, i) => {
                 const employeeId = findField(row, 'employeeId', 'Employee ID', 'employee_id', 'EmpID', 'Emp ID').trim();
                 const fullName = findField(row, 'fullName', 'Full Name', 'full_name', 'Name', 'Employee Name').trim();
 
-                if (!employeeId || !fullName) return null;
+                if (!employeeId) {
+                    errors.push(`Row ${i + 1}: Missing Employee ID`);
+                    return;
+                }
+                if (!fullName) {
+                    errors.push(`Row ${i + 1}: Missing Full Name`);
+                    return;
+                }
 
                 const rawDob = findField(row, 'dateOfBirth', 'Date of Birth', 'DOB', 'date_of_birth', 'Birth Date').trim();
                 const dateOfBirth = rawDob ? (parseFlexibleDate(rawDob) || rawDob) : '';
 
-                return {
+                validRows.push({
                     id: '', // will be set by Firestore
                     employeeId,
                     fullName,
@@ -203,14 +230,7 @@ const AdminLegacySystemsPage: React.FC<AdminLegacySystemsPageProps> = ({ logActi
                     rawData: row,
                     claimed: false,
                     importedAt: new Date().toISOString(),
-                };
-            }).filter(Boolean) as LegacyImportedEmployee[];
-
-            const errors: string[] = [];
-            const validRows = rows.filter((r, i) => {
-                if (!r.employeeId) { errors.push(`Row ${i + 1}: Missing Employee ID`); return false; }
-                if (!r.fullName) { errors.push(`Row ${i + 1}: Missing Full Name`); return false; }
-                return true;
+                });
             });
 
             // Smart Merge Logic
@@ -267,6 +287,7 @@ const AdminLegacySystemsPage: React.FC<AdminLegacySystemsPageProps> = ({ logActi
 
     const handleSaveEdit = async () => {
         if (!editingImport) return;
+        setEditError(null);
         setIsSaving(true);
         try {
             // Update the main fields, also merge into rawData for fallback matching
@@ -281,9 +302,9 @@ const AdminLegacySystemsPage: React.FC<AdminLegacySystemsPageProps> = ({ logActi
             await updateLegacyImport(editingImport.id, updated);
             logAction('UPDATE', 'SYSTEM', `Updated legacy record for ${editingImport.employeeId}`);
             setEditingImport(null);
-        } catch (e) {
+        } catch (e: any) {
             console.error("Error updating legacy import:", e);
-            alert("Failed to update record.");
+            setEditError(e?.message || "Failed to update record.");
         }
         setIsSaving(false);
     };
@@ -469,10 +490,10 @@ const AdminLegacySystemsPage: React.FC<AdminLegacySystemsPageProps> = ({ logActi
                         <div className="flex items-center space-x-4">
                             <label className="flex items-center space-x-2 px-5 py-3 bg-amber-600 text-white rounded-xl font-semibold text-sm cursor-pointer hover:bg-amber-700 transition-colors shadow-md">
                                 {isUploading ? <Loader2 size={18} className="animate-spin" /> : <Upload size={18} />}
-                                <span>{isUploading ? 'Processing...' : 'Upload CSV File'}</span>
+                                <span>{isUploading ? 'Processing...' : 'Upload CSV / Excel File'}</span>
                                 <input
                                     type="file"
-                                    accept=".csv,.txt"
+                                    accept=".csv,.txt,.xlsx,.xls"
                                     onChange={handleFileUpload}
                                     className="hidden"
                                     disabled={isUploading}
@@ -740,6 +761,11 @@ const AdminLegacySystemsPage: React.FC<AdminLegacySystemsPageProps> = ({ logActi
                             <div className="text-xs text-amber-600 bg-amber-50 p-2 rounded">
                                 Note: Editing here only updates the top-level searchable fields. Other custom fields from the CSV are preserved in raw data.
                             </div>
+                            {editError && (
+                                <div className="text-xs text-red-700 bg-red-50 border border-red-200 p-2.5 rounded">
+                                    {editError}
+                                </div>
+                            )}
                         </div>
 
                         <div className="px-6 py-4 border-t border-gray-100 bg-gray-50 flex justify-end gap-3">

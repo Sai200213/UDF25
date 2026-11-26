@@ -20,7 +20,7 @@ export const exportEmployeesToCSV = (
     };
 
     const isSensitiveField = (label: string) => {
-        const sensitiveKeywords = ['mobile', 'phone', 'email', 'bank', 'account', 'aadhaar', 'pan', 'ifsc', 'salary', 'ctc', 'amount'];
+        const sensitiveKeywords = ['mobile', 'phone', 'email', 'bank', 'account', 'aadhaar', 'aadhar', 'pan', 'ifsc', 'uan', 'epfo', 'esic', 'salary', 'ctc', 'amount'];
         return sensitiveKeywords.some(k => label.toLowerCase().includes(k));
     };
 

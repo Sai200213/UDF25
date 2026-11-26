@@ -21,13 +21,7 @@ const PublicHeader: React.FC = () => {
         }
     };
 
-    const navItems = user && user.type === 'Employee' ? [
-        { path: '/', label: 'Home' },
-        { path: '/dashboard', label: 'Dashboard' },
-        { path: '/blogs', label: 'Blogs' },
-        { path: '/about', label: 'About Us' },
-        { path: '/contact', label: 'Contact Us' }
-    ] : [
+    const navItems = [
         { path: '/', label: 'Home' },
         { path: '/business', label: 'Business Services' },
         { path: '/blogs', label: 'Blogs' },
@@ -43,15 +37,16 @@ const PublicHeader: React.FC = () => {
 
     const handleNavClick = (path: string) => {
         if (path.startsWith('#')) {
+            const targetId = path.substring(1);
             if (location.pathname === '/') {
-                const el = document.getElementById(path.substring(1));
+                const el = document.getElementById(targetId);
                 if (el) {
                     el.scrollIntoView({ behavior: 'smooth' });
                 }
             } else {
-                navigate('/' + path);
+                navigate({ pathname: '/', hash: targetId });
                 setTimeout(() => {
-                    const el = document.getElementById(path.substring(1));
+                    const el = document.getElementById(targetId);
                     if (el) {
                         el.scrollIntoView({ behavior: 'smooth' });
                     }

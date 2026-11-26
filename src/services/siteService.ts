@@ -61,7 +61,11 @@ export const updateSiteDetails = async (
 
 export const saveAllSites = async (sites: Site[]): Promise<void> => {
     const sitesRef = doc(db, SETTINGS_COLLECTION, SITES_DOC_ID);
-    await setDoc(sitesRef, { sites: stripUndefined(sites) }, { merge: true });
+    const cleanedSites = stripUndefined(sites);
+    await runTransaction(db, async (tx) => {
+        await tx.get(sitesRef);
+        tx.set(sitesRef, { sites: cleanedSites }, { merge: true });
+    });
     await logSystemAction('UPDATE', 'SITES', `Updated sites portfolio configuration (${sites.length} sites total)`);
 };
 

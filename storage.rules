@@ -21,15 +21,6 @@ rules_version = '2';
 service firebase.storage {
   match /b/{bucket}/o {
 
-    // ── Size & Type Guard ─────────────────────────────────────────────────────
-    // Shared validation used by any rule that allows writes below.
-    // Prevents DoS/billing exploits: max 10MB, images or PDFs only.
-    function isValidUpload() {
-      return request.resource == null ||
-             (request.resource.size < 10 * 1024 * 1024 &&
-              request.resource.contentType.matches('image/.*|application/pdf'));
-    }
-
     // ── Public Assets (Logos, Banners, Blog Cover Images) ────────────────────
     // Read is open. Writes are blocked here — handled via Cloud Function only.
     match /public/{allPaths=**} {

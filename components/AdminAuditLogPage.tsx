@@ -22,13 +22,26 @@ const AdminAuditLogPage: React.FC<AdminAuditLogPageProps> = ({ userRole, isSuper
     useEffect(() => {
         let filter: { actorId?: string } | undefined;
 
+        const hasPermission = (p: Permission) => {
+            if (isSuperAdmin) return true;
+            if (userRole?.isDisabled === true) return false;
+            const overrides = (user as any)?.permissionOverrides;
+            if (overrides && overrides[p] !== undefined) return Boolean(overrides[p]);
+            return Boolean(userRole?.permissions?.includes(p));
+        };
+
         const hasFullAccess =
             isSuperAdmin ||
-            userRole?.permissions.includes(Permission.MANAGE_SYSTEM) ||
-            userRole?.permissions.includes(Permission.VIEW_AUDIT_LOGS);
+            hasPermission(Permission.MANAGE_SYSTEM) ||
+            hasPermission(Permission.VIEW_AUDIT_LOGS);
 
         const currentUid = user?.id || (user as any)?.uid || (user as any)?.portalId;
-        if (!hasFullAccess && currentUid) {
+        if (!hasFullAccess) {
+            if (!currentUid) {
+                setAuditLogs([]);
+                setIsLoading(false);
+                return;
+            }
             filter = { actorId: currentUid };
         }
 
@@ -131,7 +144,6 @@ const AdminAuditLogPage: React.FC<AdminAuditLogPageProps> = ({ userRole, isSuper
                             <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Action</th>
                             <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Module</th>
                             <th className="px-6 py-3 text-left text-xs font-medium text-gray-500 uppercase tracking-wider">Details</th>
-                            {/* Hidden column header — only shows in privilege mode */}
                         </tr>
                     </thead>
                     <tbody className="bg-white divide-y divide-gray-200">

@@ -4,6 +4,7 @@ import { db, functions } from '../firebase/config';
 import { httpsCallable } from 'firebase/functions';
 import { collection, doc, getDoc, setDoc, writeBatch, serverTimestamp, getDocs, query, where } from 'firebase/firestore';
 import { resolveLocation, validateBulkImportLocations } from './subUnitUtils';
+import { safeRegexTest } from './safeRegex';
 import { hashCandidatePassword } from '../services/employeeService';
 import * as XLSX from 'xlsx';
 
@@ -40,7 +41,8 @@ export interface DuplicateConflict {
     employeeId?: string;
     phoneNumber?: string;
     aadharNo?: string;
-    matchType: 'EmployeeID' | 'Phone' | 'Aadhar';
+    panNumber?: string;
+    matchType: 'EmployeeID' | 'Phone' | 'Aadhar' | 'PAN';
     existingRecordId: string; // The ID in Firestore
     targetCollection: 'employees' | 'submissions';
 }
@@ -223,8 +225,7 @@ export const validateField = (field: FormField, value: any, severity: Validation
         }
 
         try {
-            const regex = new RegExp(patternString);
-            if (!regex.test(String(value))) {
+            if (!safeRegexTest(patternString, String(value))) {
                 let msg = "Invalid format.";
                 if (field.label?.toLowerCase().includes('phone') || field.label?.toLowerCase().includes('mobile')) msg = "Invalid phone number format.";
                 else if (field.allowedPattern === 'alphabets') msg = "Only alphabets allowed.";
@@ -407,8 +408,9 @@ export const parseCSV = (csvString: string): BulkImportRow[] => {
     const content = csvString.replace(/^\uFEFF/, '');
 
     // Helper to expand scientific notation (Aadhar/UAN often export as 1.23E+11) and preserve leading zeros
-    const normalizeValue = (val: string): string => {
-        let trimmed = val.trim();
+    const normalizeValue = (val: any): string => {
+        if (val === undefined || val === null) return '';
+        let trimmed = String(val).trim();
         // If wrapped in Excel formula quotes like ="00123", unwrap it to preserve leading zeros
         if (trimmed.startsWith('="') && trimmed.endsWith('"')) {
             trimmed = trimmed.substring(2, trimmed.length - 1);
@@ -452,58 +454,80 @@ export const parseCSV = (csvString: string): BulkImportRow[] => {
         rows.push(currentRow);
     }
 
-    if (rows.length < 2) return [];
+    return mapGridToBulkImportRows(rows, normalizeValue);
+};
 
-    const rawHeaders = rows[0];
-    const headers = rawHeaders.map(h => h.toLowerCase().trim().replace(/\s+/g, '_'));
+export const mapGridToBulkImportRows = (
+    rows: any[][],
+    normalizeValue?: (val: any) => string
+): BulkImportRow[] => {
+    if (!rows || rows.length < 2) return [];
+
+    const norm = normalizeValue || ((val: any): string => {
+        if (val === undefined || val === null) return '';
+        let trimmed = String(val).trim();
+        if (trimmed.startsWith('="') && trimmed.endsWith('"')) {
+            trimmed = trimmed.substring(2, trimmed.length - 1);
+        }
+        if (/^[+\-]?\d+(\.\d+)?[eE][+\-]?\d+$/.test(trimmed)) {
+            const num = Number(trimmed);
+            if (!isNaN(num)) {
+                return num.toLocaleString('en-US', { useGrouping: false, maximumFractionDigits: 0 });
+            }
+        }
+        return trimmed;
+    });
+
+    const rawHeaders = (rows[0] || []).map(h => String(h ?? '').trim());
+    const headers = rawHeaders.map(h => h.toLowerCase().replace(/\s+/g, '_'));
     const importRows: BulkImportRow[] = [];
+
+    const fieldMap: Record<string, string> = {
+        'name': 'fullName',
+        'full_name': 'fullName',
+        'employee_name': 'fullName',
+        'personnel': 'fullName',
+        'personnel_name': 'fullName',
+        'person_name': 'fullName',
+        'staff_name': 'fullName',
+        'candidate_name': 'fullName',
+        'phone': 'phoneNumber',
+        'mobile': 'phoneNumber',
+        'phone_number': 'phoneNumber',
+        'dob': 'dateOfBirth',
+        'date_of_birth': 'dateOfBirth',
+        'unit': 'location',
+        'facility': 'location',
+        'site_name': 'location',
+        'unit_name': 'location',
+        'unit_or_facility': 'location',
+        'unit_code_/_unit_name_/_sub_unit': 'location',
+        'location': 'location',
+        'sub_unit': 'location',
+        'unit_code': 'location',
+        'emp_id': 'employeeId',
+        'employee_id': 'employeeId',
+        'id': 'employeeId',
+        'joining': 'joiningDate',
+        'joining_date': 'joiningDate',
+        'join_date': 'joiningDate',
+        'title': 'designation',
+        'role': 'designation',
+        'position': 'designation',
+        'post_of_apply': 'designation',
+        'post_applied_for': 'designation'
+    };
 
     for (let i = 1; i < rows.length; i++) {
         const values = rows[i];
-        if (values.length === 0 || (values.length === 1 && !values[0])) continue;
+        if (!Array.isArray(values) || values.length === 0 || (values.length === 1 && !String(values[0] ?? '').trim())) continue;
 
         const row: any = {};
 
         rawHeaders.forEach((rawHeader, index) => {
+            if (!rawHeader) return;
             const header = headers[index];
-            const value = normalizeValue(values[index] || '');
-
-            const fieldMap: Record<string, string> = {
-                'name': 'fullName',
-                'full_name': 'fullName',
-                'employee_name': 'fullName',
-                'personnel': 'fullName',
-                'personnel_name': 'fullName',
-                'person_name': 'fullName',
-                'staff_name': 'fullName',
-                'candidate_name': 'fullName',
-                'phone': 'phoneNumber',
-                'mobile': 'phoneNumber',
-                'phone_number': 'phoneNumber',
-                'dob': 'dateOfBirth',
-                'date_of_birth': 'dateOfBirth',
-                'unit': 'location',
-                'facility': 'location',
-                'site_name': 'location',
-                'unit_name': 'location',
-                'unit_or_facility': 'location',
-                'unit_code_/_unit_name_/_sub_unit': 'location',
-                'location': 'location',
-                'sub_unit': 'location',
-                'unit_code': 'location',
-                'emp_id': 'employeeId',
-                'employee_id': 'employeeId',
-                'id': 'employeeId',
-                'joining': 'joiningDate',
-                'joining_date': 'joiningDate',
-                'join_date': 'joiningDate',
-                'title': 'designation',
-                'role': 'designation',
-                'position': 'designation',
-                'post_of_apply': 'designation',
-                'post_applied_for': 'designation'
-            };
-
+            const value = norm(values[index] ?? '');
             const mappedKey = fieldMap[header] || header;
             row[mappedKey] = value;
 
@@ -542,7 +566,9 @@ export const generateDefaultPassword = (fullName: string, dobString?: string, se
 // Generate employee ID conforming to /^[A-Z]{2}\d{6}$/ (e.g. HY123456 or UD123456)
 const generateEmployeeId = (prefix: string = 'UD'): string => {
     const cleanPrefix = (prefix.replace(/[^A-Za-z]/g, '').slice(0, 2) || 'UD').toUpperCase().padEnd(2, 'D');
-    const randomDigits = Math.floor(100000 + Math.random() * 900000).toString();
+    const randBuf = new Uint32Array(1);
+    crypto.getRandomValues(randBuf);
+    const randomDigits = (100000 + (randBuf[0] % 900000)).toString();
     return `${cleanPrefix}${randomDigits}`;
 };
 
@@ -559,7 +585,12 @@ export const checkForDatabaseDuplicates = async (
     // Identifiers for cross-referencing
     const phoneFieldId = allFields.find(f => f.label?.toLowerCase().includes('phone'))?.id;
     const resolvedAadharField = allFields.find(f => f.label?.toLowerCase().includes('aadhar') || f.label?.toLowerCase().includes('aadhaar'));
-    const aadharFieldId = resolvedAadharField?.id || '18855ee9-0d66-41d6-988b-128b776a8c5b'; // Dynamic lookup with fallback
+    const aadharFieldId = resolvedAadharField?.id || '18855ee9-0d66-41d6-988b-128b776a8c5b';
+    const resolvedPanField = allFields.find(f => {
+        const lbl = f.label?.toLowerCase() || '';
+        return lbl.includes('pan') && !lbl.includes('company');
+    });
+    const panFieldId = resolvedPanField?.id || 'da8edb18-4bed-41ca-8233-2280b97dac8d';
 
     // Fetch targeted employees and onboarding submissions using chunked queries to avoid memory issues and full table scans
     const csvIds = Array.from(new Set(rows.map(r => r.employeeId?.trim()).filter(Boolean)));
@@ -567,6 +598,13 @@ export const checkForDatabaseDuplicates = async (
     const csvAadhars = Array.from(new Set(rows.map(r => {
         const aadharKey = Object.keys(r).find(k => k.toLowerCase().includes('aadhar') || k.toLowerCase().includes('aadhaar'));
         return aadharKey ? String(r[aadharKey] || '').trim() : '';
+    }).filter(Boolean)));
+    const csvPans = Array.from(new Set(rows.map(r => {
+        const panKey = Object.keys(r).find(k => {
+            const lk = k.toLowerCase();
+            return (lk === 'pan' || lk === 'pannumber' || lk.includes('pancard') || lk.includes('pan card') || lk.includes('pan no'));
+        });
+        return panKey ? String(r[panKey] || '').trim().toUpperCase() : '';
     }).filter(Boolean)));
 
     const chunk = <T>(arr: T[], size: number): T[][] => {
@@ -596,13 +634,27 @@ export const checkForDatabaseDuplicates = async (
         }
     }
 
-    // Chunked queries by Aadhaar
+    // Chunked queries by Aadhaar (both top-level indexed field and nested form fields — UDF-AUD-259)
     for (const chunkAadhars of chunk(csvAadhars, 30)) {
         if (chunkAadhars.length > 0) {
+            empQueries.push(getDocs(query(collection(db, EMPLOYEES_COLLECTION), where("aadhaarNumber", "in", chunkAadhars))));
             empQueries.push(getDocs(query(collection(db, EMPLOYEES_COLLECTION), where(`data.${aadharFieldId}`, "in", chunkAadhars))));
             empQueries.push(getDocs(query(collection(db, EMPLOYEES_COLLECTION), where(`profileData.${aadharFieldId}`, "in", chunkAadhars))));
+            subQueries.push(getDocs(query(collection(db, SUBMISSIONS_COLLECTION), where("aadhaarNumber", "in", chunkAadhars))));
             subQueries.push(getDocs(query(collection(db, SUBMISSIONS_COLLECTION), where(`formData.${aadharFieldId}`, "in", chunkAadhars))));
             subQueries.push(getDocs(query(collection(db, SUBMISSIONS_COLLECTION), where(`data.${aadharFieldId}`, "in", chunkAadhars))));
+        }
+    }
+
+    // Chunked queries by PAN (both top-level indexed field and nested form fields — UDF-AUD-259)
+    for (const chunkPans of chunk(csvPans, 30)) {
+        if (chunkPans.length > 0) {
+            empQueries.push(getDocs(query(collection(db, EMPLOYEES_COLLECTION), where("panNumber", "in", chunkPans))));
+            empQueries.push(getDocs(query(collection(db, EMPLOYEES_COLLECTION), where(`data.${panFieldId}`, "in", chunkPans))));
+            empQueries.push(getDocs(query(collection(db, EMPLOYEES_COLLECTION), where(`profileData.${panFieldId}`, "in", chunkPans))));
+            subQueries.push(getDocs(query(collection(db, SUBMISSIONS_COLLECTION), where("panNumber", "in", chunkPans))));
+            subQueries.push(getDocs(query(collection(db, SUBMISSIONS_COLLECTION), where(`formData.${panFieldId}`, "in", chunkPans))));
+            subQueries.push(getDocs(query(collection(db, SUBMISSIONS_COLLECTION), where(`data.${panFieldId}`, "in", chunkPans))));
         }
     }
 
@@ -614,6 +666,7 @@ export const checkForDatabaseDuplicates = async (
     const empById = new Map<string, string>(); // employeeId -> docId
     const empByPhone = new Map<string, string>(); // phone -> docId
     const empByAadhar = new Map<string, string>(); // aadhar -> docId
+    const empByPan = new Map<string, string>(); // pan -> docId
 
     for (const snap of empSnaps) {
         snap.docs.forEach((docSnap: any) => {
@@ -626,14 +679,18 @@ export const checkForDatabaseDuplicates = async (
             if (phone) empByPhone.set(phone, docSnap.id);
             if (d.phoneNumber) empByPhone.set(String(d.phoneNumber).trim(), docSnap.id);
 
-            const aadhar = String(d.data?.[aadharFieldId] || d.profileData?.[aadharFieldId] || "").trim();
+            const aadhar = String(d.aadhaarNumber || d.data?.[aadharFieldId] || d.profileData?.[aadharFieldId] || "").trim();
             if (aadhar) empByAadhar.set(aadhar, docSnap.id);
+
+            const pan = String(d.panNumber || d.data?.[panFieldId] || d.profileData?.[panFieldId] || "").trim().toUpperCase();
+            if (pan) empByPan.set(pan, docSnap.id);
         });
     }
 
     const subById = new Map<string, string>(); // employeeId -> docId
     const subByPhone = new Map<string, string>(); // phone -> docId
     const subByAadhar = new Map<string, string>(); // aadhar -> docId
+    const subByPan = new Map<string, string>(); // pan -> docId
 
     for (const snap of subSnaps) {
         snap.docs.forEach((docSnap: any) => {
@@ -646,8 +703,11 @@ export const checkForDatabaseDuplicates = async (
             if (phone) subByPhone.set(phone, docSnap.id);
             if (d.phoneNumber) subByPhone.set(String(d.phoneNumber).trim(), docSnap.id);
 
-            const aadhar = String(d.data?.[aadharFieldId] || d.formData?.[aadharFieldId] || "").trim();
+            const aadhar = String(d.aadhaarNumber || d.data?.[aadharFieldId] || d.formData?.[aadharFieldId] || "").trim();
             if (aadhar) subByAadhar.set(aadhar, docSnap.id);
+
+            const pan = String(d.panNumber || d.data?.[panFieldId] || d.formData?.[panFieldId] || "").trim().toUpperCase();
+            if (pan) subByPan.set(pan, docSnap.id);
         });
     }
 
@@ -659,6 +719,11 @@ export const checkForDatabaseDuplicates = async (
         const phoneNumber = row.phoneNumber?.trim() || (phoneFieldId ? row[phoneFieldId]?.trim() : '');
         const aadharKey = Object.keys(row).find(k => k.toLowerCase().includes('aadhar') || k.toLowerCase().includes('aadhaar'));
         const aadharNo = aadharKey ? String(row[aadharKey] || '').trim() : '';
+        const panKey = Object.keys(row).find(k => {
+            const lk = k.toLowerCase();
+            return (lk === 'pan' || lk === 'pannumber' || lk.includes('pancard') || lk.includes('pan card') || lk.includes('pan no'));
+        });
+        const panNo = panKey ? String(row[panKey] || '').trim().toUpperCase() : '';
 
         // 1. Check Employees in memory
         if (employeeId && empById.has(employeeId)) {
@@ -697,6 +762,18 @@ export const checkForDatabaseDuplicates = async (
             continue;
         }
 
+        if (panNo && empByPan.has(panNo)) {
+            conflicts.push({
+                row: rowNum,
+                fullName: row.fullName,
+                panNumber: panNo,
+                matchType: 'PAN',
+                existingRecordId: empByPan.get(panNo)!,
+                targetCollection: 'employees'
+            });
+            continue;
+        }
+
         // 2. Check Submissions in memory
         if (employeeId && subById.has(employeeId)) {
             conflicts.push({
@@ -729,6 +806,18 @@ export const checkForDatabaseDuplicates = async (
                 aadharNo,
                 matchType: 'Aadhar',
                 existingRecordId: subByAadhar.get(aadharNo)!,
+                targetCollection: 'submissions'
+            });
+            continue;
+        }
+
+        if (panNo && subByPan.has(panNo)) {
+            conflicts.push({
+                row: rowNum,
+                fullName: row.fullName,
+                panNumber: panNo,
+                matchType: 'PAN',
+                existingRecordId: subByPan.get(panNo)!,
                 targetCollection: 'submissions'
             });
             continue;
@@ -876,12 +965,12 @@ export const bulkImportEmployees = async (
             const finalPasswordHash = existingEmpDoc?.passwordHash || defaultPasswordHash;
             const finalIsDefaultPassword = existingEmpDoc?.isDefaultPassword !== undefined ? existingEmpDoc.isDefaultPassword : true;
 
-            // Build form data
+            // Build form data (store siteId in unitFieldId for consistent dropdown/filter resolution — UDF-AUD-260)
             const formData: Record<string, any> = {};
             if (nameFieldId) formData[nameFieldId] = row.fullName || '';
             if (phoneFieldId) formData[phoneFieldId] = row.phoneNumber || '';
             if (dobFieldId) formData[dobFieldId] = row.dateOfBirth || '';
-            if (unitFieldId) formData[unitFieldId] = siteName;
+            if (unitFieldId) formData[unitFieldId] = siteId || siteName;
 
             // Copy any extra fields
             Object.keys(row).forEach(key => {
@@ -915,6 +1004,15 @@ export const bulkImportEmployees = async (
                 }
             });
 
+            const aadharRowKey = Object.keys(row).find(k => k.toLowerCase().includes('aadhar') || k.toLowerCase().includes('aadhaar'));
+            const panRowKey = Object.keys(row).find(k => {
+                const lk = k.toLowerCase();
+                return (lk === 'pan' || lk === 'pannumber' || lk.includes('pancard') || lk.includes('pan card') || lk.includes('pan no'));
+            });
+            const rowAadhaar = aadharRowKey ? String(row[aadharRowKey] || '').trim() : '';
+            const rowPan = panRowKey ? String(row[panRowKey] || '').trim().toUpperCase() : '';
+            const rowEmail = row.email ? String(row.email).trim().toLowerCase() : '';
+
             // Create submission document
             const submissionRef = doc(db, SUBMISSIONS_COLLECTION, submissionId);
             const submissionData = {
@@ -930,6 +1028,10 @@ export const bulkImportEmployees = async (
                 siteName,
                 subUnitId,
                 subUnitName,
+                phoneNumber: row.phoneNumber || '',
+                ...(rowEmail ? { email: rowEmail } : {}),
+                ...(rowAadhaar ? { aadhaarNumber: rowAadhaar } : {}),
+                ...(rowPan ? { panNumber: rowPan } : {}),
                 passwordHash: finalPasswordHash,
                 isDefaultPassword: finalIsDefaultPassword,
                 needsProfileCompletion: importMode === 'pending_profile',
@@ -972,6 +1074,10 @@ export const bulkImportEmployees = async (
                     siteName,
                     subUnitId,
                     subUnitName,
+                    phoneNumber: row.phoneNumber || '',
+                    ...(rowEmail ? { email: rowEmail } : {}),
+                    ...(rowAadhaar ? { aadhaarNumber: rowAadhaar } : {}),
+                    ...(rowPan ? { panNumber: rowPan } : {}),
                     isActive: true,
                     needsProfileCompletion: importMode === 'pending_profile',
                     profileStatus: importMode === 'pending_profile' ? 'waiting_for_employee' : 'approved',
@@ -979,9 +1085,12 @@ export const bulkImportEmployees = async (
                     isRelieved: false,
                     data: formData,
                     profileData: {
+                        ...formData,
                         personalDetails: {
                             fullName: row.fullName || '',
-                            phoneNumber: row.phoneNumber || ''
+                            phoneNumber: row.phoneNumber || '',
+                            ...(rowEmail ? { email: rowEmail } : {}),
+                            ...(row.dateOfBirth ? { dateOfBirth: row.dateOfBirth } : {})
                         }
                     },
                     activeAssignments: [assignment],

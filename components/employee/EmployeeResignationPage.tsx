@@ -22,7 +22,7 @@ interface EmployeeResignationPageProps {
 
 const EmployeeResignationPage: React.FC<EmployeeResignationPageProps> = ({
   employeeId, employeeData, existingRequests, onSubmitRequest, formSections, roles, workflowConfigs,
-  activeAssignments = [], sites = [], currentSiteId
+  activeAssignments = [] as any[], sites = [] as any[], currentSiteId
 }) => {
   const [resignationDate, setResignationDate] = useState('');
   const [reason, setReason] = useState('');

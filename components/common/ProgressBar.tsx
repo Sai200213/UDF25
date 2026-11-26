@@ -28,7 +28,7 @@ const ProgressBar: React.FC<ProgressBarProps> = ({ sections, currentStep }) => {
           const isUpcoming = index > currentStep;
 
           return (
-            <li key={sectionName} className="relative flex-1">
+            <li key={`${index}-${sectionName}`} className="relative flex-1">
               {/* Connecting line (except for the first item) */}
               {index > 0 && (
                 <div

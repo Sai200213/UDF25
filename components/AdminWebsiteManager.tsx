@@ -6,6 +6,9 @@ import { Edit, Trash, Plus, Globe, Settings, PlusCircle, Save, BookOpen, MapPin,
 import { db } from '../src/firebase/config';
 import { collection, getDocs, getDoc, doc, query, orderBy, where, updateDoc, setDoc, deleteDoc, addDoc, onSnapshot, limit } from 'firebase/firestore';
 import { sanitizeHtml } from '../src/utils/sanitizeHtml';
+import { Permission } from '../types';
+import { useAuth } from '../src/context/AuthContext';
+import { logSystemAction } from '../src/services/auditService';
 
 const getFormattedImageUrl = (url?: string) => {
     if (!url) return '';
@@ -17,8 +20,18 @@ const getFormattedImageUrl = (url?: string) => {
 };
 
 const AdminWebsiteManager: React.FC<{ isSuperAdmin: boolean; userRole?: any; allowedSiteIds?: string[] }> = ({ isSuperAdmin, userRole, allowedSiteIds }) => {
+    const { user: authUser } = useAuth();
     const [activeTab, setActiveTab] = useState<'blogs' | 'about_services' | 'contact_careers' | 'attendance' | 'quizzes' | 'rewards_rules' | 'usage_billing'>('blogs');
     const [webConfig, setWebConfig] = useState<WebsiteServiceData | null>(null);
+
+    const hasPerm = (p: Permission): boolean => {
+        if (isSuperAdmin) return true;
+        if (userRole?.isDisabled === true) return false;
+        const overrides = (authUser as any)?.permissionOverrides;
+        if (overrides && overrides[p] !== undefined) return Boolean(overrides[p]);
+        return Boolean(userRole?.permissions?.includes(p));
+    };
+    const hasWebsiteManagePerm = isSuperAdmin || hasPerm(Permission.MANAGE_SYSTEM);
 
     // Usage & Billing States
     const [metrics, setMetrics] = useState<any>(null);
@@ -41,15 +54,20 @@ const AdminWebsiteManager: React.FC<{ isSuperAdmin: boolean; userRole?: any; all
     };
 
     const updatePortalConfigField = async (field: string, value: any) => {
+        if (!hasWebsiteManagePerm) {
+            setMessage('Permission denied: System Management permission required.');
+            return;
+        }
         try {
             await setDoc(doc(db, 'settings', 'portal_config'), {
                 [field]: value
             }, { merge: true });
+            await logSystemAction('UPDATE', 'SETTINGS', `Updated portal configuration safeguard "${field}"`).catch(() => {});
             setMessage('Safeguard configuration updated.');
             setTimeout(() => setMessage(''), 3000);
         } catch (err: any) {
             console.error("Failed to update config field:", err);
-            alert(`Failed to save config: ${err.message}`);
+            setMessage(`Failed to save config: ${err.message}`);
         }
     };
 
@@ -137,7 +155,12 @@ const AdminWebsiteManager: React.FC<{ isSuperAdmin: boolean; userRole?: any; all
 
     const loadAttendanceRecords = async () => {
         try {
-            const siteIds = (!isSuperAdmin && allowedSiteIds && allowedSiteIds.length > 0) ? allowedSiteIds.slice(0, 30) : null;
+            const hasAttendanceScopeAll = isSuperAdmin || hasPerm(Permission.EMPLOYEES_VIEW_SCOPE_ALL) || hasPerm('MANAGE_ALL_SITES' as Permission);
+            if (!hasAttendanceScopeAll && (!allowedSiteIds || allowedSiteIds.length === 0)) {
+                setAttendanceRecords([]);
+                return;
+            }
+            const siteIds = (!hasAttendanceScopeAll && allowedSiteIds && allowedSiteIds.length > 0) ? allowedSiteIds.slice(0, 30) : null;
             const q = siteIds
                 ? query(collection(db, 'attendance'), where('siteId', 'in', siteIds), orderBy('date', 'desc'), limit(200))
                 : query(collection(db, 'attendance'), orderBy('date', 'desc'), limit(200));
@@ -181,6 +204,10 @@ const AdminWebsiteManager: React.FC<{ isSuperAdmin: boolean; userRole?: any; all
 
     const handleSaveQuiz = async (e: React.FormEvent) => {
         e.preventDefault();
+        if (!hasWebsiteManagePerm) {
+            setMessage('Permission denied: System Management permission required.');
+            return;
+        }
         setSaving(true);
         try {
             const payload = {
@@ -196,26 +223,33 @@ const AdminWebsiteManager: React.FC<{ isSuperAdmin: boolean; userRole?: any; all
             if (editingQuiz) {
                 const ref = doc(db, 'safety_quizzes', editingQuiz.id);
                 await updateDoc(ref, payload);
+                await logSystemAction('UPDATE', 'SYSTEM', `Updated safety quiz question ${editingQuiz.id}`).catch(() => {});
             } else {
-                await addDoc(collection(db, 'safety_quizzes'), payload);
+                const added = await addDoc(collection(db, 'safety_quizzes'), payload);
+                await logSystemAction('CREATE', 'SYSTEM', `Created safety quiz question ${added.id}`).catch(() => {});
             }
 
             setMessage('Quiz question saved successfully!');
             await loadQuizzes();
             setIsQuizModalOpen(false);
             setTimeout(() => setMessage(''), 3000);
-        } catch (err) {
+        } catch (err: any) {
             console.error("Failed to save quiz:", err);
-            alert("Failed to save quiz question");
+            setMessage(`Failed to save quiz question: ${err?.message || 'Error'}`);
         } finally {
             setSaving(false);
         }
     };
 
     const handleDeleteQuiz = async (id: string) => {
+        if (!hasWebsiteManagePerm) {
+            setMessage('Permission denied: System Management permission required.');
+            return;
+        }
         if (!window.confirm("Are you sure you want to delete this safety quiz question?")) return;
         try {
             await deleteDoc(doc(db, 'safety_quizzes', id));
+            await logSystemAction('DELETE', 'SYSTEM', `Deleted safety quiz question ${id}`).catch(() => {});
             setMessage('Quiz question deleted successfully.');
             await loadQuizzes();
             setTimeout(() => setMessage(''), 3000);
@@ -226,6 +260,10 @@ const AdminWebsiteManager: React.FC<{ isSuperAdmin: boolean; userRole?: any; all
 
     const handleSaveRules = async (e: React.FormEvent) => {
         e.preventDefault();
+        if (!hasWebsiteManagePerm) {
+            setMessage('Permission denied: System Management permission required.');
+            return;
+        }
         setSaving(true);
         try {
             const rulesRef = doc(db, 'settings', 'gamification_rules');
@@ -235,11 +273,12 @@ const AdminWebsiteManager: React.FC<{ isSuperAdmin: boolean; userRole?: any; all
                 streakPoints: Number(streakPoints),
                 rewards: rulesRewards
             });
+            await logSystemAction('UPDATE', 'SETTINGS', 'Updated gamification points rules and rewards catalog').catch(() => {});
             setMessage('Rules and rewards config saved successfully!');
             setTimeout(() => setMessage(''), 3000);
-        } catch (err) {
+        } catch (err: any) {
             console.error("Failed to save point rules:", err);
-            alert("Failed to save rules");
+            setMessage(`Failed to save rules: ${err?.message || 'Error'}`);
         } finally {
             setSaving(false);
         }
@@ -256,10 +295,15 @@ const AdminWebsiteManager: React.FC<{ isSuperAdmin: boolean; userRole?: any; all
     // Save Website Configuration (About, Services, Contact, Careers)
     const handleSaveConfig = async () => {
         if (!webConfig) return;
+        if (!hasWebsiteManagePerm) {
+            setMessage('Permission denied: System Management permission required.');
+            return;
+        }
         setSaving(true);
         setMessage('');
         try {
             await updateWebsiteConfig(webConfig);
+            await logSystemAction('UPDATE', 'SETTINGS', 'Updated public website configuration').catch(() => {});
             setMessage('Website settings updated successfully!');
             setTimeout(() => setMessage(''), 3000);
         } catch (err) {
@@ -309,6 +353,10 @@ const AdminWebsiteManager: React.FC<{ isSuperAdmin: boolean; userRole?: any; all
     // Save Blog Post (Create or Update)
     const handleSaveBlog = async (e: React.FormEvent) => {
         e.preventDefault();
+        if (!hasWebsiteManagePerm) {
+            setMessage('Permission denied: System Management permission required.');
+            return;
+        }
         setSaving(true);
         setMessage('');
         try {
@@ -326,9 +374,11 @@ const AdminWebsiteManager: React.FC<{ isSuperAdmin: boolean; userRole?: any; all
 
             if (editingPost) {
                 await updateBlogPost(editingPost.id, blogData);
+                await logSystemAction('UPDATE', 'SYSTEM', `Updated blog post "${blogData.title}" (${editingPost.id})`).catch(() => {});
                 setMessage('Blog post updated successfully!');
             } else {
-                await createBlogPost(blogData);
+                const newId = await createBlogPost(blogData);
+                await logSystemAction('CREATE', 'SYSTEM', `Created blog post "${blogData.title}" (${newId})`).catch(() => {});
                 setMessage('Blog post published successfully!');
             }
             
@@ -345,10 +395,15 @@ const AdminWebsiteManager: React.FC<{ isSuperAdmin: boolean; userRole?: any; all
 
     // Delete Blog Post
     const handleDeleteBlogClick = async (post: BlogPost) => {
+        if (!hasWebsiteManagePerm) {
+            setMessage('Permission denied: System Management permission required.');
+            return;
+        }
         if (!window.confirm(`Are you sure you want to delete "${post.title}" and remove its picture?`)) return;
         setSaving(true);
         try {
             await deleteBlogPost(post.id, post.imageUrl);
+            await logSystemAction('DELETE', 'SYSTEM', `Deleted blog post "${post.title}" (${post.id})`).catch(() => {});
             setMessage('Blog post and associated picture deleted successfully.');
             await loadData();
             setTimeout(() => setMessage(''), 3000);

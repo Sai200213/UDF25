@@ -111,14 +111,14 @@ export default defineConfig(({ mode }) => {
           ]
         },
         workbox: {
-          maximumFileSizeToCacheInBytes: 4 * 1024 * 1024, // 4 MB
+          maximumFileSizeToCacheInBytes: 2 * 1024 * 1024, // 2 MB cap; heavy vendor chunks excluded (UDF-AUD-303)
           skipWaiting: true,
           clientsClaim: true,
           globIgnores: [
             '**/version.json',
             ...((env.VITE_APP_TARGET || process.env.VITE_APP_TARGET) === 'public'
-              ? ['**/Admin*.js', '**/admin*.js']
-              : [])
+              ? ['**/Admin*.js', '**/admin*.js', '**/vendor-excel*.js', '**/vendor-pdf*.js']
+              : ['**/vendor-excel*.js', '**/vendor-pdf*.js'])
           ],
           navigateFallbackDenylist: [
             /^\/version\.json$/,

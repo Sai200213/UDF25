@@ -17,18 +17,72 @@ var FOLDERS = {
     BLOCKED: 'Blocked Employees'
 };
 
-function checkFirestoreAccess(idToken, collection, docId) {
+function getFirestoreDocRest(idToken, collection, docId) {
   try {
-    var firestoreUrl = "https://firestore.googleapis.com/v1/projects/" + PROJECT_ID + "/databases/(default)/documents/" + collection + "/" + docId;
+    var firestoreUrl = "https://firestore.googleapis.com/v1/projects/" + PROJECT_ID + "/databases/(default)/documents/" + collection + "/" + encodeURIComponent(docId);
     var response = UrlFetchApp.fetch(firestoreUrl, {
       method: "get",
       headers: { "Authorization": "Bearer " + idToken },
       muteHttpExceptions: true
     });
-    return response.getResponseCode() === 200;
+    if (response.getResponseCode() !== 200) return null;
+    return JSON.parse(response.getContentText());
   } catch (e) {
-    return false;
+    return null;
   }
+}
+
+function checkFirestoreAccess(idToken, collection, docId) {
+  return getFirestoreDocRest(idToken, collection, docId) !== null;
+}
+
+function extractStringArrayField(fieldObj) {
+  if (!fieldObj || !fieldObj.arrayValue || !Array.isArray(fieldObj.arrayValue.values)) return [];
+  var out = [];
+  for (var i = 0; i < fieldObj.arrayValue.values.length; i++) {
+    var v = fieldObj.arrayValue.values[i];
+    if (v && typeof v.stringValue === 'string') out.push(v.stringValue);
+  }
+  return out;
+}
+
+function extractDocumentDisplayName(doc) {
+  if (!doc || !doc.fields) return "";
+  var f = doc.fields;
+  if (f.applicantName && f.applicantName.stringValue) return f.applicantName.stringValue;
+  if (f.fullName && f.fullName.stringValue) return f.fullName.stringValue;
+  if (f.name && f.name.stringValue) return f.name.stringValue;
+  return "";
+}
+
+function isDescendantOfRoot(item, rootId, depth) {
+  if (!item) return false;
+  var d = depth || 0;
+  if (item.getId && item.getId() === rootId) return true;
+  if (d > 6) return false;
+  try {
+    var parents = item.getParents();
+    while (parents.hasNext()) {
+      var p = parents.next();
+      if (p.getId() === rootId) return true;
+      if (isDescendantOfRoot(p, rootId, d + 1)) return true;
+    }
+  } catch (e) {}
+  return false;
+}
+
+function findFolderInsideRoot(folderName) {
+  if (!folderName) return null;
+  var folders = DriveApp.getFoldersByName(folderName);
+  while (folders.hasNext()) {
+    var f = folders.next();
+    if (isDescendantOfRoot(f, ROOT_FOLDER_ID, 0)) return f;
+  }
+  return null;
+}
+
+function sanitizeDriveSegment(val) {
+  return String(val || "").replace(/[\\/:*?"<>|]/g, "_").trim().slice(0, 120);
 }
 
 /**
@@ -98,13 +152,51 @@ function verifyViaApi(idToken) {
         }
         var roleId = userDoc.fields && userDoc.fields.roleId && userDoc.fields.roleId.stringValue;
         var userType = userDoc.fields && userDoc.fields.type && userDoc.fields.type.stringValue;
+        var restrictedRoles = ['role-bgv-vendor', 'role-security-guard', 'role-viewer', 'guest'];
         isSuperAdmin = (!isDisabled && (roleId === 'role-super-admin' || roleId === 'super-admin' || userType === 'SuperAdmin'));
-        isStaff = !isDisabled && (isSuperAdmin || userType === 'Admin' || userType === 'Staff');
+        if (!isSuperAdmin && roleId && restrictedRoles.indexOf(roleId) !== -1) {
+          return { isValid: false, error: "ROLE_RESTRICTED" };
+        }
+
+        var permsMap = {};
+        if (roleId) {
+          var roleDoc = getFirestoreDocRest(idToken, "roles", roleId);
+          if (roleDoc && roleDoc.fields) {
+            if (roleDoc.fields.isDisabled && roleDoc.fields.isDisabled.booleanValue === true && !isSuperAdmin) {
+              return { isValid: false, error: "ROLE_DISABLED" };
+            }
+            var rolePerms = extractStringArrayField(roleDoc.fields.permissions);
+            for (var rp = 0; rp < rolePerms.length; rp++) {
+              permsMap[rolePerms[rp]] = true;
+            }
+          }
+        }
+        if (userDoc.fields && userDoc.fields.permissionOverrides && userDoc.fields.permissionOverrides.mapValue && userDoc.fields.permissionOverrides.mapValue.fields) {
+          var ovFields = userDoc.fields.permissionOverrides.mapValue.fields;
+          for (var ovKey in ovFields) {
+            if (ovFields.hasOwnProperty(ovKey) && ovFields[ovKey] && typeof ovFields[ovKey].booleanValue === 'boolean') {
+              permsMap[ovKey] = ovFields[ovKey].booleanValue;
+            }
+          }
+        }
+
+        isStaff = !isDisabled && isActive && (isSuperAdmin || userType === 'Admin' || userType === 'Staff');
       }
     } catch (err) {}
     
-    return { isValid: true, uid: uid, isSuperAdmin: isSuperAdmin, isStaff: isStaff };
+    return { isValid: true, uid: uid, isSuperAdmin: isSuperAdmin, isStaff: isStaff, permissions: permsMap || {} };
   } catch(e) { return { isValid: false }; }
+}
+
+function hasDrivePermission(authInfo, permList) {
+  if (!authInfo || !authInfo.isValid) return false;
+  if (authInfo.isSuperAdmin) return true;
+  if (!authInfo.isStaff) return false;
+  var perms = authInfo.permissions || {};
+  for (var i = 0; i < permList.length; i++) {
+    if (perms[permList[i]] === true) return true;
+  }
+  return false;
 }
 
 /**
@@ -120,34 +212,35 @@ function doPost(e) {
       return reply({ success: false, error: "Unauthorized: Invalid or missing Firebase Authentication Token" });
     }
     
-    // 🛡️ SECURITY: Verify SuperAdmin / Staff status for administrative directory actions (UDF-AUD-421, UDF-AUD-13, UDF-AUD-197)
-    var adminActions = [
-      'copy_folder_contents',
-      'copy_specific_subfolders',
-      'create_employee_folder',
-      'sync_folder',
-      'rename_employee_folder',
-      'approve_employee',
-      'delete_employee',
-      'restore_employee',
-      'permanent_delete_employee',
-      'block_employee',
-      'unblock_employee',
-      'relieve_employee',
-      'rejoin_employee'
-    ];
-    
-    var isAdministrative = adminActions.indexOf(data.action) !== -1;
-    if (isAdministrative && !authInfo.isSuperAdmin && !authInfo.isStaff) {
-      return reply({ success: false, error: "Forbidden: Only authorized HR Administrators can execute folder management actions" });
-    }
-    
-    // 📁 ACTIONS
-    // 👉 submit_to_form restricted to SuperAdmin or verified Staff (UDF-AUD-13)
-    if (data.action === 'submit_to_form') {
-      if (!authInfo.isSuperAdmin && !authInfo.isStaff) {
-        return reply({ success: false, error: "Forbidden: Staff authorization required for form submission" });
+    var actionPermissionsMap = {
+      'permanent_delete_employee': [], // Strictly SuperAdmin only
+      'delete_employee': ['DELETE_EMPLOYEE', 'DELETE_SUBMISSION'],
+      'restore_employee': ['EMPLOYEES_ACTION_RESTORE', 'DELETE_EMPLOYEE'],
+      'relieve_employee': ['EMPLOYEES_ACTION_RELIEVE', 'RESIGNATIONS_APPROVE'],
+      'rejoin_employee': ['EMPLOYEES_ACTION_REJOIN'],
+      'block_employee': ['EMPLOYEES_EDIT_PROFILE', 'SUBMISSIONS_REJECT'],
+      'unblock_employee': ['EMPLOYEES_EDIT_PROFILE', 'EMPLOYEES_ACTION_RESTORE'],
+      'approve_employee': ['SUBMISSIONS_APPROVE', 'EMPLOYEES_EDIT_PROFILE'],
+      'rename_employee_folder': ['SUBMISSIONS_APPROVE', 'EMPLOYEES_EDIT_PROFILE', 'EMPLOYEES_CORRECT_ID'],
+      'copy_folder_contents': ['SUBMISSIONS_APPROVE', 'EMPLOYEES_EDIT_PROFILE', 'EMPLOYEES_ACTION_REJOIN'],
+      'copy_specific_subfolders': ['SUBMISSIONS_APPROVE', 'EMPLOYEES_EDIT_PROFILE', 'EMPLOYEES_ACTION_REJOIN'],
+      'create_employee_folder': ['SUBMISSIONS_APPROVE', 'EMPLOYEES_EDIT_PROFILE'],
+      'sync_folder': ['SUBMISSIONS_APPROVE', 'EMPLOYEES_EDIT_PROFILE'],
+      'submit_to_form': ['SUBMISSIONS_APPROVE', 'EMPLOYEES_EDIT_PROFILE']
+    };
+
+    if (actionPermissionsMap.hasOwnProperty(data.action)) {
+      if (data.action === 'permanent_delete_employee') {
+        if (!authInfo.isSuperAdmin) {
+          return reply({ success: false, error: "Forbidden: Permanent Drive folder deletion requires SuperAdmin privileges" });
+        }
+      } else if (!hasDrivePermission(authInfo, actionPermissionsMap[data.action])) {
+        return reply({ success: false, error: "Forbidden: Insufficient Drive permission for action '" + data.action + "'" });
       }
+    }
+
+    // 📁 ACTIONS
+    if (data.action === 'submit_to_form') {
       return submitToForm(data.fields, data.email);
     }
     if (data.action === 'copy_folder_contents') return handleCopyFolder(data.sourceFolderName, data.targetFolderName);
@@ -171,15 +264,26 @@ function doPost(e) {
     if (data.action === 'unblock_employee') return moveFolderAction(data.employeeName, data.uniqueId, FOLDERS.ACTIVE, data.folderName);
     
     if (data.base64) {
-      // 🛡️ SECURITY: Verify folder ownership for non-super-admins
+      // 🛡️ SECURITY: Verify folder ownership & resolve authoritative employeeName from Firestore
+      var resolvedName = "";
       var hasUploadAccess = authInfo.isSuperAdmin || false;
-      if (!hasUploadAccess && data.uniqueId) {
-        hasUploadAccess = checkFirestoreAccess(data.token, "employees", data.uniqueId) ||
-                          checkFirestoreAccess(data.token, "onboarding_submissions", data.uniqueId) ||
-                          checkFirestoreAccess(data.token, "draft_submissions", data.uniqueId);
+      if (data.uniqueId) {
+        var empDoc = getFirestoreDocRest(data.token, "employees", data.uniqueId);
+        var subDoc = empDoc ? null : getFirestoreDocRest(data.token, "onboarding_submissions", data.uniqueId);
+        var drfDoc = (empDoc || subDoc) ? null : getFirestoreDocRest(data.token, "draft_submissions", data.uniqueId);
+        var matchedDoc = empDoc || subDoc || drfDoc;
+        if (matchedDoc) {
+          hasUploadAccess = true;
+          resolvedName = extractDocumentDisplayName(matchedDoc);
+        }
       }
       if (!hasUploadAccess) {
         return reply({ success: false, error: "Forbidden: You do not have ownership access to this employee folder" });
+      }
+      if (resolvedName) {
+        data.employeeName = resolvedName;
+      } else if (!authInfo.isSuperAdmin) {
+        data.employeeName = "Employee";
       }
       return handleUpload(data);
     }
@@ -196,10 +300,12 @@ function doPost(e) {
 
 function handleUpload(data) {
   var root = DriveApp.getFolderById(ROOT_FOLDER_ID);
-  var isPending = data.uniqueId && (data.uniqueId.startsWith('SUB-') || data.uniqueId.startsWith('UDF-'));
+  var safeUniqueId = sanitizeDriveSegment(data.uniqueId);
+  var safeEmpName = sanitizeDriveSegment(data.employeeName) || "Employee";
+  var isPending = safeUniqueId && (safeUniqueId.indexOf('SUB-') === 0 || safeUniqueId.indexOf('UDF-') === 0);
   var targetParent = getOrCreateFolder(root, isPending ? FOLDERS.PENDING : FOLDERS.ACTIVE);
   
-  var folderName = data.uniqueId ? (data.uniqueId + " - " + data.employeeName) : data.employeeName;
+  var folderName = safeUniqueId ? (safeUniqueId + " - " + safeEmpName) : safeEmpName;
   var employeeFolder = getOrCreateFolder(targetParent, folderName);
   
   var subFolderName = "Joining Documents";
@@ -210,7 +316,8 @@ function handleUpload(data) {
   var targetFolder = getOrCreateFolder(employeeFolder, subFolderName);
   var base64Data = data.base64.split(',')[1] || data.base64;
   var decoded = Utilities.base64Decode(base64Data);
-  var blob = Utilities.newBlob(decoded, "application/octet-stream", data.filename);
+  var safeFilename = sanitizeDriveSegment(data.filename || "document") || "document";
+  var blob = Utilities.newBlob(decoded, "application/octet-stream", safeFilename);
   
   var file = targetFolder.createFile(blob);
   
@@ -229,22 +336,19 @@ function approveEmployee(oldFolderName, newFolderName) {
     var folders = pendingFolder.getFoldersByName(oldFolderName);
     if (folders.hasNext()) {
       var folder = folders.next();
-      // 1. Rename the folder
-      folder.setName(newFolderName);
-      // 2. Move from Pending to Active
+      folder.setName(sanitizeDriveSegment(newFolderName) || newFolderName);
       folder.moveTo(activeFolder);
       Logger.log("✅ Approved: Renamed '" + oldFolderName + "' → '" + newFolderName + "' and moved to Active.");
       return reply({ success: true, message: "Folder renamed and moved to Active Employees" });
     }
     
-    // Fallback: try to find anywhere in Drive (in case it was already moved somehow)
-    var allFolders = DriveApp.getFoldersByName(oldFolderName);
-    if (allFolders.hasNext()) {
-      var folder = allFolders.next();
-      folder.setName(newFolderName);
-      folder.moveTo(activeFolder);
-      Logger.log("⚠️ Approved (fallback): Found outside Pending, renamed and moved to Active.");
-      return reply({ success: true, message: "Folder found outside Pending, renamed and moved to Active" });
+    // Fallback scoped strictly inside ROOT_FOLDER_ID
+    var scopedFolder = findFolderInsideRoot(oldFolderName);
+    if (scopedFolder) {
+      scopedFolder.setName(sanitizeDriveSegment(newFolderName) || newFolderName);
+      scopedFolder.moveTo(activeFolder);
+      Logger.log("⚠️ Approved (fallback inside root): Renamed and moved to Active.");
+      return reply({ success: true, message: "Folder found in Root, renamed and moved to Active" });
     }
     
     Logger.log("❌ Approve failed: Folder not found: " + oldFolderName);
@@ -255,18 +359,17 @@ function approveEmployee(oldFolderName, newFolderName) {
   }
 }
 
-// --- RENAME FOLDER (Actually renames now!) ---
+// --- RENAME FOLDER (Scoped strictly inside ROOT_FOLDER_ID) ---
 
 function renameFolder(oldName, newName) {
   try {
-    var folders = DriveApp.getFoldersByName(oldName);
-    if (folders.hasNext()) {
-      var folder = folders.next();
-      folder.setName(newName);
+    var folder = findFolderInsideRoot(oldName);
+    if (folder) {
+      folder.setName(sanitizeDriveSegment(newName) || newName);
       Logger.log("✅ Renamed: '" + oldName + "' → '" + newName + "'");
       return reply({ success: true, message: "Folder renamed successfully" });
     }
-    Logger.log("⚠️ Rename: Folder not found: " + oldName);
+    Logger.log("⚠️ Rename: Folder not found inside root: " + oldName);
     return reply({ success: false, error: "Folder not found: " + oldName });
   } catch (e) {
     Logger.log("❌ renameFolder error: " + e.toString());
@@ -373,9 +476,8 @@ function moveFolderAction(name, id, targetParentName, specificFolderName) {
   try {
     var root = DriveApp.getFolderById(ROOT_FOLDER_ID);
     var searchName = specificFolderName || (id + " - " + name);
-    var folders = DriveApp.getFoldersByName(searchName);
-    if (folders.hasNext()) {
-      var folder = folders.next();
+    var folder = findFolderInsideRoot(searchName);
+    if (folder) {
       var targetParent = getOrCreateFolder(root, targetParentName);
       folder.moveTo(targetParent);
       return reply({ success: true, message: "Folder moved to " + targetParentName });
@@ -387,9 +489,9 @@ function moveFolderAction(name, id, targetParentName, specificFolderName) {
 function permanentDeleteAction(name, id, specificFolderName) {
   try {
     var searchName = specificFolderName || (id + " - " + name);
-    var folders = DriveApp.getFoldersByName(searchName);
-    if (folders.hasNext()) {
-      var folderId = folders.next().getId();
+    var folder = findFolderInsideRoot(searchName);
+    if (folder) {
+      var folderId = folder.getId();
       Drive.Files.remove(folderId);
       return reply({ success: true, message: "Folder permanently wiped" });
     }
@@ -400,9 +502,10 @@ function permanentDeleteAction(name, id, specificFolderName) {
 function handleCreateEmployeeFolder(employeeName, uniqueId) {
   try {
     var root = DriveApp.getFolderById(ROOT_FOLDER_ID);
-    var isPending = uniqueId && (uniqueId.startsWith('SUB-') || uniqueId.startsWith('UDF-'));
+    var isPending = uniqueId && (uniqueId.indexOf('SUB-') === 0 || uniqueId.indexOf('UDF-') === 0);
     var targetParent = getOrCreateFolder(root, isPending ? FOLDERS.PENDING : FOLDERS.ACTIVE);
-    var folderName = uniqueId ? (uniqueId + " - " + employeeName) : employeeName;
+    var safeEmpName = sanitizeDriveSegment(employeeName) || "Employee";
+    var folderName = uniqueId ? (sanitizeDriveSegment(uniqueId) + " - " + safeEmpName) : safeEmpName;
     var employeeFolder = getOrCreateFolder(targetParent, folderName);
     return reply({ success: true, folderName: folderName, folderUrl: employeeFolder.getUrl(), folderId: employeeFolder.getId() });
   } catch (e) {
@@ -412,11 +515,10 @@ function handleCreateEmployeeFolder(employeeName, uniqueId) {
 
 function handleSyncFolder(employeeName, uniqueId, currentFolder) {
   try {
-    var root = DriveApp.getFolderById(ROOT_FOLDER_ID);
-    var targetName = currentFolder || (uniqueId ? (uniqueId + " - " + employeeName) : employeeName);
-    var folders = DriveApp.getFoldersByName(targetName);
-    if (folders.hasNext()) {
-      var folder = folders.next();
+    var safeEmpName = sanitizeDriveSegment(employeeName) || "Employee";
+    var targetName = currentFolder || (uniqueId ? (sanitizeDriveSegment(uniqueId) + " - " + safeEmpName) : safeEmpName);
+    var folder = findFolderInsideRoot(targetName);
+    if (folder) {
       return reply({ success: true, folderName: folder.getName(), folderUrl: folder.getUrl(), folderId: folder.getId() });
     }
     return handleCreateEmployeeFolder(employeeName, uniqueId);
@@ -427,17 +529,13 @@ function handleSyncFolder(employeeName, uniqueId, currentFolder) {
 
 function handleCopyFolder(sourceFolderName, targetFolderName) {
   try {
-    var srcFolders = DriveApp.getFoldersByName(sourceFolderName);
-    if (!srcFolders.hasNext()) return reply({ success: false, error: "Source folder not found: " + sourceFolderName });
-    var srcFolder = srcFolders.next();
+    var srcFolder = findFolderInsideRoot(sourceFolderName);
+    if (!srcFolder) return reply({ success: false, error: "Source folder not found inside root: " + sourceFolderName });
 
-    var dstFolders = DriveApp.getFoldersByName(targetFolderName);
-    var dstFolder;
-    if (dstFolders.hasNext()) {
-      dstFolder = dstFolders.next();
-    } else {
+    var dstFolder = findFolderInsideRoot(targetFolderName);
+    if (!dstFolder) {
       var root = DriveApp.getFolderById(ROOT_FOLDER_ID);
-      dstFolder = root.createFolder(targetFolderName);
+      dstFolder = root.createFolder(sanitizeDriveSegment(targetFolderName) || targetFolderName);
     }
 
     copyAllContents(srcFolder, dstFolder);
@@ -449,13 +547,11 @@ function handleCopyFolder(sourceFolderName, targetFolderName) {
 
 function handleCopySpecificSubfolders(sourceFolderName, targetFolderName, foldersToCopy) {
   try {
-    var srcFolders = DriveApp.getFoldersByName(sourceFolderName);
-    if (!srcFolders.hasNext()) return reply({ success: false, error: "Source folder not found: " + sourceFolderName });
-    var srcFolder = srcFolders.next();
+    var srcFolder = findFolderInsideRoot(sourceFolderName);
+    if (!srcFolder) return reply({ success: false, error: "Source folder not found inside root: " + sourceFolderName });
 
-    var dstFolders = DriveApp.getFoldersByName(targetFolderName);
-    if (!dstFolders.hasNext()) return reply({ success: false, error: "Target folder not found: " + targetFolderName });
-    var dstFolder = dstFolders.next();
+    var dstFolder = findFolderInsideRoot(targetFolderName);
+    if (!dstFolder) return reply({ success: false, error: "Target folder not found inside root: " + targetFolderName });
 
     var subList = Array.isArray(foldersToCopy) ? foldersToCopy : [];
     for (var i = 0; i < subList.length; i++) {

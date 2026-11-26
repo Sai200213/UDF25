@@ -332,14 +332,22 @@ export const submitComplaint = async (
         let finalSiteId = siteId || '';
         let finalSiteName = siteName || '';
 
-        // If site is not provided, look up from employee record
+        // If site is not provided, look up from employee record including Form Builder UUID 52ae217b-2602-4337-a1cd-a1f9bd36a4b0 (UDF-AUD-167)
         if (!finalSiteId && userId) {
             try {
                 const { resolveEmployeeDoc } = await import('./employeeService');
                 const emp = await resolveEmployeeDoc(userId);
                 if (emp?.data) {
-                    finalSiteId = emp.data.currentSiteId || (emp.data as any).siteId || '';
-                    finalSiteName = emp.data.siteName || '';
+                    const eData: any = emp.data;
+                    const siteUuid = '52ae217b-2602-4337-a1cd-a1f9bd36a4b0';
+                    finalSiteId = eData.currentSiteId ||
+                        eData.siteId ||
+                        eData.formData?.[siteUuid] ||
+                        eData.data?.[siteUuid] ||
+                        eData.profileData?.[siteUuid] ||
+                        eData[siteUuid] ||
+                        '';
+                    finalSiteName = eData.siteName || eData.unit || '';
                 }
             } catch (_) {}
         }
@@ -362,8 +370,39 @@ export const submitComplaint = async (
     }
 };
 
-export const subscribeToComplaints = (callback: (complaints: ComplaintItem[]) => void): (() => void) => {
-    const q = query(collection(db, 'complaints'), orderBy('timestamp', 'desc'), limit(200));
+export const subscribeToComplaints = (
+    callback: (complaints: ComplaintItem[]) => void,
+    allowedSiteIds?: string[],
+    limitCount: number = 100
+): (() => void) => {
+    if (allowedSiteIds !== undefined && allowedSiteIds.length === 0) {
+        callback([]);
+        return () => {};
+    }
+    if (allowedSiteIds && allowedSiteIds.length > 0) {
+        const chunks: string[][] = [];
+        for (let i = 0; i < allowedSiteIds.length; i += 10) {
+            chunks.push(allowedSiteIds.slice(i, i + 10));
+        }
+        const perChunk = new Map<number, ComplaintItem[]>();
+        const unsubs = chunks.map((chunk, idx) => {
+            const q = query(collection(db, 'complaints'), where('siteId', 'in', chunk), limit(limitCount));
+            return onSnapshot(q, (snapshot) => {
+                perChunk.set(idx, snapshot.docs.map(d => ({ id: d.id, ...(d.data() as Omit<ComplaintItem, 'id'>) })));
+                const merged: ComplaintItem[] = [];
+                const seen = new Set<string>();
+                perChunk.forEach(list => list.forEach(item => {
+                    if (!seen.has(item.id)) { seen.add(item.id); merged.push(item); }
+                }));
+                merged.sort((a: any, b: any) => (b.timestamp?.toMillis?.() || 0) - (a.timestamp?.toMillis?.() || 0));
+                callback(merged.slice(0, limitCount));
+            }, (error) => {
+                log.error('Error in scoped complaints subscription:', error);
+            });
+        });
+        return () => unsubs.forEach(u => u());
+    }
+    const q = query(collection(db, 'complaints'), orderBy('timestamp', 'desc'), limit(limitCount));
     return onSnapshot(q, (snapshot) => {
         const complaints: ComplaintItem[] = snapshot.docs.map(d => ({
             id: d.id,
@@ -447,8 +486,39 @@ export const createRewardRedemption = async (
     }
 };
 
-export const subscribeToRewardRedemptions = (callback: (redemptions: RewardRedemptionItem[]) => void): (() => void) => {
-    const q = query(collection(db, 'reward_redemptions'), orderBy('timestamp', 'desc'), limit(200));
+export const subscribeToRewardRedemptions = (
+    callback: (redemptions: RewardRedemptionItem[]) => void,
+    allowedSiteIds?: string[],
+    limitCount: number = 100
+): (() => void) => {
+    if (allowedSiteIds !== undefined && allowedSiteIds.length === 0) {
+        callback([]);
+        return () => {};
+    }
+    if (allowedSiteIds && allowedSiteIds.length > 0) {
+        const chunks: string[][] = [];
+        for (let i = 0; i < allowedSiteIds.length; i += 10) {
+            chunks.push(allowedSiteIds.slice(i, i + 10));
+        }
+        const perChunk = new Map<number, RewardRedemptionItem[]>();
+        const unsubs = chunks.map((chunk, idx) => {
+            const q = query(collection(db, 'reward_redemptions'), where('siteId', 'in', chunk), limit(limitCount));
+            return onSnapshot(q, (snapshot) => {
+                perChunk.set(idx, snapshot.docs.map(d => ({ id: d.id, ...(d.data() as Omit<RewardRedemptionItem, 'id'>) })));
+                const merged: RewardRedemptionItem[] = [];
+                const seen = new Set<string>();
+                perChunk.forEach(list => list.forEach(item => {
+                    if (!seen.has(item.id)) { seen.add(item.id); merged.push(item); }
+                }));
+                merged.sort((a: any, b: any) => (b.timestamp?.toMillis?.() || 0) - (a.timestamp?.toMillis?.() || 0));
+                callback(merged.slice(0, limitCount));
+            }, (error) => {
+                log.error('Error in scoped reward redemptions subscription:', error);
+            });
+        });
+        return () => unsubs.forEach(u => u());
+    }
+    const q = query(collection(db, 'reward_redemptions'), orderBy('timestamp', 'desc'), limit(limitCount));
     return onSnapshot(q, (snapshot) => {
         const redemptions: RewardRedemptionItem[] = snapshot.docs.map(d => ({
             id: d.id,
@@ -529,8 +599,11 @@ export interface ContactInquiryItem {
     updatedBy?: string;
 }
 
-export const subscribeToContactInquiries = (callback: (inquiries: ContactInquiryItem[]) => void): (() => void) => {
-    const q = query(collection(db, 'contact_messages'), orderBy('timestamp', 'desc'), limit(200));
+export const subscribeToContactInquiries = (
+    callback: (inquiries: ContactInquiryItem[]) => void,
+    limitCount: number = 100
+): (() => void) => {
+    const q = query(collection(db, 'contact_messages'), orderBy('timestamp', 'desc'), limit(limitCount));
     return onSnapshot(q, (snapshot) => {
         const inquiries: ContactInquiryItem[] = snapshot.docs.map(d => ({
             id: d.id,

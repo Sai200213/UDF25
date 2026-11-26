@@ -115,3 +115,39 @@ export const refreshStaffClaims = async (targetUid: string): Promise<boolean> =>
         return false;
     }
 };
+
+export interface UpdateStaffUserPayload {
+    uid: string;
+    name: string;
+    email: string;
+    username: string;
+    roleId: string;
+    sitesManaged: string[];
+    allowedPrefillFieldIds?: string[];
+}
+
+/**
+ * Calls `updateStaffUserServer` to atomically update allowlisted staff profile fields,
+ * sync Firebase Auth email when edited, and atomically update settings/sites. (UDF-AUD-127, 292, 293)
+ */
+export const updateStaffUserServer = async (payload: UpdateStaffUserPayload): Promise<{ success: boolean; uid: string; emailChanged: boolean; updatedSites?: any[] | null }> => {
+    const updateFn = httpsCallable<
+        UpdateStaffUserPayload,
+        { success: boolean; uid: string; emailChanged: boolean; updatedSites?: any[] | null }
+    >(functions, 'updateStaffUserServer');
+    const result = await updateFn(payload);
+    return result.data;
+};
+
+/**
+ * Completes the mandatory first-login / post-reset staff password change on the server
+ * after recent re-authentication, updating Firebase Auth and clearing `mustChangePassword`. (UDF-AUD-400)
+ */
+export const completeOwnStaffPasswordChange = async (newPassword: string): Promise<{ success: boolean }> => {
+    const completeFn = httpsCallable<{ newPassword: string }, { success: boolean }>(
+        functions,
+        'completeOwnStaffPasswordChange'
+    );
+    const result = await completeFn({ newPassword });
+    return result.data;
+};

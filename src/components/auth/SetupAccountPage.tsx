@@ -36,6 +36,9 @@ const SetupAccountPage: React.FC = () => {
                     googleIdToken: result.idToken
                 });
 
+                // Refresh Firebase Auth ID token so claims/provider changes take effect immediately (UDF-AUD-315)
+                try { await getAuth().currentUser?.getIdToken(true); } catch { /* ignore token refresh errors */ }
+
                 // Update local context
                 setUser({ ...user, authProvider: 'google', isDefaultPassword: false });
                 navigate('/employee/dashboard');
@@ -71,6 +74,9 @@ const SetupAccountPage: React.FC = () => {
                 // SECURITY: Hash password server-side with bcrypt via Cloud Function
                 const setupPasswordFn = httpsCallable(functions, 'setupEmployeePassword');
                 await setupPasswordFn({ employeeId: targetEmpId, newPassword });
+
+                // Refresh Firebase Auth ID token so claims/session state stay synchronized (UDF-AUD-315)
+                try { await getAuth().currentUser?.getIdToken(true); } catch { /* ignore token refresh errors */ }
 
                 // Update local context
                 setUser({ ...user, authProvider: 'manual', isDefaultPassword: false });

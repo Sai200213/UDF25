@@ -4,7 +4,7 @@ import { AccountUpdateRequest, RequestStatus, Role, WorkflowConfig, Site, Submit
 import Button from './common/Button';
 import Modal from './common/Modal';
 import Textarea from './common/Textarea';
-import { CheckCircle, XCircle, Eye, History, FileText, Zap, Shield, RotateCcw, Trash2 } from 'lucide-react';
+import { CheckCircle, XCircle, Eye, History, FileText, Zap, Shield, RotateCcw, Trash2, Loader2 } from 'lucide-react';
 import { getEmployeeLookupMap } from '../src/services/employeeService';
 import { getEffectiveApprovalLevel, isRoleAssignedToSite } from '../src/utils/workflowHelper';
 import { useData } from '../src/contexts/DataContext';
@@ -12,15 +12,15 @@ import SecureDocumentLink from '../src/components/common/SecureDocumentLink';
 
 interface AdminAccountUpdateManagementPageProps {
   accountUpdateRequests: AccountUpdateRequest[];
-  onAction: (requestId: string, newStatus: RequestStatus, adminComments?: string, isBypass?: boolean) => void;
+  onAction: (requestId: string, newStatus: RequestStatus, adminComments?: string, isBypass?: boolean) => void | Promise<void>;
   userRole?: Role;
   isSuperAdmin: boolean;
   workflowConfigs: WorkflowConfig[];
   sites: Site[];
   submittedForms?: SubmittedFormData[];
   authUser: User | null;
-  onRevert?: (requestId: string, level: number) => void;
-  onDelete?: (requestId: string) => void;
+  onRevert?: (requestId: string, level: number) => void | Promise<void>;
+  onDelete?: (requestId: string) => void | Promise<void>;
   allowedSiteIds?: string[];
 }
 
@@ -35,6 +35,7 @@ const AdminAccountUpdateManagementPage: React.FC<AdminAccountUpdateManagementPag
   const [revertTargetLevel, setRevertTargetLevel] = useState(1);
   const [filterStatus, setFilterStatus] = useState<RequestStatus | 'ALL'>('ALL');
   const [isLookupLoading, setIsLookupLoading] = useState(false);
+  const [isProcessingAction, setIsProcessingAction] = useState(false);
 
   const config = workflowConfigs.find(c => c.moduleId === 'ACCOUNT_UPDATES');
   const hasPermission = (p: Permission) => {
@@ -93,7 +94,7 @@ const AdminAccountUpdateManagementPage: React.FC<AdminAccountUpdateManagementPag
             </Button>
           ))}
         </div>
-        {userRole?.name.toLowerCase().includes('field officer') && (
+        {allowedSiteIds !== undefined && !isSuperAdmin && (
           <div className="bg-blue-50 border border-blue-200 text-blue-700 px-3 py-1.5 rounded-md text-xs font-bold flex items-center">
             <Shield size={14} className="mr-2" /> Showing Assigned Sites Only
           </div>
@@ -153,19 +154,35 @@ const AdminAccountUpdateManagementPage: React.FC<AdminAccountUpdateManagementPag
               <div><p className="text-xs text-gray-400 uppercase font-bold">Update Field</p><p>{selectedRequest.fieldLabel}</p></div>
               <div>
                 <p className="text-xs text-gray-400 uppercase font-bold">Current</p>
-                {typeof selectedRequest.currentValue === 'string' && (selectedRequest.currentValue.startsWith('employees/') || selectedRequest.currentValue.startsWith('onboarding/') || selectedRequest.currentValue.startsWith('http')) ? (
-                  <SecureDocumentLink path={selectedRequest.currentValue} className="text-sm text-gray-600 underline">View Current File</SecureDocumentLink>
-                ) : (
-                  <p className="text-gray-500">{String(selectedRequest.currentValue || 'None')}</p>
-                )}
+                {(() => {
+                  const val = selectedRequest.currentValue as any;
+                  const filePath = typeof val === 'string' && (val.startsWith('employees/') || val.startsWith('onboarding/') || val.startsWith('http'))
+                    ? val
+                    : (val && typeof val === 'object' && !Array.isArray(val) ? (val.storagePath || val.driveUrl || val.url || val.path || null) : null);
+                  if (filePath && (typeof filePath === 'string' && (filePath.startsWith('employees/') || filePath.startsWith('onboarding/') || filePath.startsWith('http')))) {
+                    return <SecureDocumentLink path={filePath} className="text-sm text-gray-600 underline">View Current File</SecureDocumentLink>;
+                  }
+                  const displayText = Array.isArray(val)
+                    ? val.join(', ')
+                    : (val && typeof val === 'object' ? (val.name || val.label || val.value || JSON.stringify(val)) : String(val || 'None'));
+                  return <p className="text-gray-500">{displayText}</p>;
+                })()}
               </div>
               <div>
                 <p className="text-xs text-blue-600 uppercase font-bold">Requested</p>
-                {typeof selectedRequest.requestedValue === 'string' && (selectedRequest.requestedValue.startsWith('employees/') || selectedRequest.requestedValue.startsWith('onboarding/') || selectedRequest.requestedValue.startsWith('http')) ? (
-                  <SecureDocumentLink path={selectedRequest.requestedValue} className="text-sm font-bold text-blue-700 underline">View New Uploaded File</SecureDocumentLink>
-                ) : (
-                  <p className="font-bold text-blue-700">{String(selectedRequest.requestedValue)}</p>
-                )}
+                {(() => {
+                  const val = selectedRequest.requestedValue as any;
+                  const filePath = typeof val === 'string' && (val.startsWith('employees/') || val.startsWith('onboarding/') || val.startsWith('http'))
+                    ? val
+                    : (val && typeof val === 'object' && !Array.isArray(val) ? (val.storagePath || val.driveUrl || val.url || val.path || null) : null);
+                  if (filePath && (typeof filePath === 'string' && (filePath.startsWith('employees/') || filePath.startsWith('onboarding/') || filePath.startsWith('http')))) {
+                    return <SecureDocumentLink path={filePath} className="text-sm font-bold text-blue-700 underline">View New Uploaded File</SecureDocumentLink>;
+                  }
+                  const displayText = Array.isArray(val)
+                    ? val.join(', ')
+                    : (val && typeof val === 'object' ? (val.name || val.label || val.value || JSON.stringify(val)) : String(val || 'None'));
+                  return <p className="font-bold text-blue-700">{displayText}</p>;
+                })()}
               </div>
             </div>
 
@@ -261,15 +278,22 @@ const AdminAccountUpdateManagementPage: React.FC<AdminAccountUpdateManagementPag
                             <Button
                               variant="secondary"
                               size="sm"
-                              onClick={() => {
+                              disabled={isProcessingAction}
+                              onClick={async () => {
                                 const target = isSuperAdmin ? revertTargetLevel : effectiveLevel - 1;
                                 if (window.confirm(`Revert to Level ${target}?`)) {
-                                  onRevert?.(selectedRequest.id, target);
-                                  closeDetailsModal();
+                                  setIsProcessingAction(true);
+                                  try {
+                                    await onRevert?.(selectedRequest.id, target);
+                                    closeDetailsModal();
+                                  } finally {
+                                    setIsProcessingAction(false);
+                                  }
                                 }
                               }}
                               className="bg-amber-100 text-amber-700"
                             >
+                              {isProcessingAction ? <Loader2 size={14} className="mr-1 animate-spin" /> : null}
                               {isSuperAdmin ? 'Revert' : 'Revert One Step'}
                             </Button>
                           )}
@@ -279,7 +303,20 @@ const AdminAccountUpdateManagementPage: React.FC<AdminAccountUpdateManagementPag
                   })()}
                   <div className="flex justify-end space-x-2">
                     {hasPermission(Permission.ACCOUNT_UPDATES_REJECT) && (
-                      <Button variant="danger" onClick={() => { onAction(selectedRequest.id, RequestStatus.REJECTED, adminComments); closeDetailsModal(); }}>
+                      <Button
+                        variant="danger"
+                        disabled={isProcessingAction}
+                        onClick={async () => {
+                          setIsProcessingAction(true);
+                          try {
+                            await onAction(selectedRequest.id, RequestStatus.REJECTED, adminComments);
+                            closeDetailsModal();
+                          } finally {
+                            setIsProcessingAction(false);
+                          }
+                        }}
+                      >
+                        {isProcessingAction ? <Loader2 size={16} className="mr-1 animate-spin" /> : null}
                         Reject Update
                       </Button>
                     )}
@@ -293,22 +330,39 @@ const AdminAccountUpdateManagementPage: React.FC<AdminAccountUpdateManagementPag
                         <div className="flex gap-2">
                           <Button 
                             variant="primary" 
-                            onClick={() => { onAction(selectedRequest.id, RequestStatus.APPROVED, adminComments, false); closeDetailsModal(); }} 
+                            disabled={isProcessingAction}
+                            onClick={async () => {
+                              setIsProcessingAction(true);
+                              try {
+                                await onAction(selectedRequest.id, RequestStatus.APPROVED, adminComments, false);
+                                closeDetailsModal();
+                              } finally {
+                                setIsProcessingAction(false);
+                              }
+                            }} 
                             className="bg-green-600 hover:bg-green-700"
                           >
+                            {isProcessingAction ? <Loader2 size={16} className="mr-1 animate-spin" /> : null}
                             {hasMoreLevels ? `Approve Level ${effectiveLevel}` : 'Final Approval'}
                           </Button>
                           {isSuperAdmin && hasMoreLevels && (
                             <Button 
                               variant="primary" 
-                              onClick={() => { 
+                              disabled={isProcessingAction}
+                              onClick={async () => { 
                                 if (window.confirm("Bypass remaining levels and grant Direct Final Approval?")) {
-                                  onAction(selectedRequest.id, RequestStatus.APPROVED, adminComments, true); 
-                                  closeDetailsModal(); 
+                                  setIsProcessingAction(true);
+                                  try {
+                                    await onAction(selectedRequest.id, RequestStatus.APPROVED, adminComments, true); 
+                                    closeDetailsModal(); 
+                                  } finally {
+                                    setIsProcessingAction(false);
+                                  }
                                 }
                               }} 
                               className="bg-emerald-700 hover:bg-emerald-800 font-semibold"
                             >
+                              {isProcessingAction ? <Loader2 size={16} className="mr-1 animate-spin" /> : null}
                               Direct Final Approval
                             </Button>
                           )}

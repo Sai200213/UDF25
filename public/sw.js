@@ -1,5 +1,5 @@
-// Service worker killer - unregisters itself and clears all caches on activation.
-// This replaces the old cached SW so browsers get fresh code on next deploy.
+// Legacy service worker cleanup - unregisters itself and clears stale caches on activation
+// without forcibly navigating open tabs away from active forms (UDF-AUD-170).
 self.addEventListener('install', () => {
   self.skipWaiting();
 });
@@ -8,7 +8,5 @@ self.addEventListener('activate', (event) => {
     caches.keys()
       .then((keys) => Promise.all(keys.map((key) => caches.delete(key))))
       .then(() => self.registration.unregister())
-      .then(() => self.clients.matchAll())
-      .then((clients) => clients.forEach((client) => client.navigate(client.url)))
   );
 });

@@ -35,9 +35,10 @@ const AdminDisciplinaryPage: React.FC<AdminDisciplinaryPageProps> = ({
   // Form State
   const [selectedEmployeeId, setSelectedEmployeeId] = useState('');
   const [actionType, setActionType] = useState<DisciplinaryActionType>(DisciplinaryActionType.VERBAL_WARNING);
-  const [incidentDate, setIncidentDate] = useState(new Date().toISOString().split('T')[0]);
+  const [incidentDate, setIncidentDate] = useState(() => new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }));
   const [description, setDescription] = useState('');
   const [supportingDoc, setSupportingDoc] = useState<File | null>(null);
+  const [formError, setFormError] = useState<string | null>(null);
 
   const hasPermission = (p: Permission) => {
     if (isSuperAdmin) return true;
@@ -78,8 +79,9 @@ const AdminDisciplinaryPage: React.FC<AdminDisciplinaryPageProps> = ({
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
+    setFormError(null);
     if (!selectedEmployeeId || !description.trim()) {
-      alert("Please select an employee and provide a description.");
+      setFormError("Please select an employee and provide a description.");
       return;
     }
 
@@ -123,8 +125,8 @@ const AdminDisciplinaryPage: React.FC<AdminDisciplinaryPageProps> = ({
     if (!hasDisciplineScopeAll) {
       if (!allowedSiteIds || allowedSiteIds.length === 0 || !action.siteId || !allowedSiteIds.includes(action.siteId)) return false;
     }
-    const matchesSearch = action.employeeName.toLowerCase().includes(searchTerm.toLowerCase()) ||
-      action.employeeId.toLowerCase().includes(searchTerm.toLowerCase());
+    const matchesSearch = (action.employeeName || '').toLowerCase().includes(searchTerm.toLowerCase()) ||
+      (action.employeeId || '').toLowerCase().includes(searchTerm.toLowerCase());
 
     return matchesSearch;
   }).sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime());
@@ -139,7 +141,7 @@ const AdminDisciplinaryPage: React.FC<AdminDisciplinaryPageProps> = ({
           <p className="text-sm text-gray-500 mt-1">Record and track warnings, notices, and disciplinary measures.</p>
         </div>
         <div className="flex space-x-3">
-          {userRole?.name.toLowerCase().includes('field officer') && (
+          {!hasDisciplineScopeAll && allowedSiteIds !== undefined && (
             <div className="bg-blue-50 border border-blue-200 text-blue-700 px-3 py-1.5 rounded-md text-xs font-bold flex items-center">
               <Shield size={14} className="mr-2" /> Showing Assigned Sites Only
             </div>
@@ -234,12 +236,17 @@ const AdminDisciplinaryPage: React.FC<AdminDisciplinaryPageProps> = ({
       </div>
 
       {isModalOpen && (
-        <Modal isOpen={isModalOpen} onClose={() => setIsModalOpen(false)} title="Issue Disciplinary Action" size="lg">
+        <Modal isOpen={isModalOpen} onClose={() => { setFormError(null); setIsModalOpen(false); }} title="Issue Disciplinary Action" size="lg">
           <form onSubmit={handleSubmit} className="space-y-4">
             <div className="bg-red-50 p-3 rounded border border-red-100 flex items-start text-sm text-red-700 mb-4">
               <AlertTriangle size={18} className="mr-2 flex-shrink-0 mt-0.5" />
               <p>This action will be permanently recorded in the employee's file. Please ensure all details are accurate.</p>
             </div>
+            {formError && (
+              <div className="bg-red-50 border border-red-200 text-red-700 px-3 py-2 rounded text-xs font-semibold">
+                {formError}
+              </div>
+            )}
 
             <Select
               label="Select Employee"

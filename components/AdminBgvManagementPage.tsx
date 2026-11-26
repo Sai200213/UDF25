@@ -66,7 +66,7 @@ export const AdminBgvManagementPage: React.FC<AdminBgvManagementPageProps> = ({
   isSuperAdmin,
   userRole,
   sites,
-  formSections = [],
+  formSections = [] as FormSection[],
   portalConfig,
   setPortalConfig,
   onNotify,

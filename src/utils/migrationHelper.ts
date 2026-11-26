@@ -11,9 +11,12 @@ export const createInitialAdmin = async (userId: string, email: string, name: st
     try {
         await setDoc(doc(db, 'staff_accounts', userId), {
             username: userId,
-            email: email,
+            usernameLower: userId.toLowerCase().trim(),
+            email: email.toLowerCase().trim(),
             name: name,
-            roleId: roleId
+            roleId: roleId,
+            isDisabled: false,
+            createdAt: new Date().toISOString()
         });
         log.log("Admin created:", userId);
     } catch (e) {

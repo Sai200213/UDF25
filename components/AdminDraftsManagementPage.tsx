@@ -1,6 +1,6 @@
 
 import React, { useState, useMemo } from 'react';
-import { DraftSubmission, Role, SubmittedFormData, Permission } from '../types';
+import { DraftSubmission, Role, SubmittedFormData, Permission, User } from '../types';
 import Button from './common/Button';
 import Modal from './common/Modal';
 import { Trash2, Search, FileClock, Info, LayoutDashboard, CheckCircle2 } from 'lucide-react';
@@ -13,15 +13,27 @@ interface AdminDraftsManagementPageProps {
     isSuperAdmin: boolean;
     userRole?: Role;
     submittedForms?: SubmittedFormData[];
+    allowedSiteIds?: string[];
+    authUser?: User | null;
 }
 
 const AdminDraftsManagementPage: React.FC<AdminDraftsManagementPageProps> = ({
-    drafts, isSuperAdmin, userRole, submittedForms = []
+    drafts, isSuperAdmin, userRole, submittedForms = [] as SubmittedFormData[], allowedSiteIds, authUser
 }) => {
     const [searchTerm, setSearchTerm] = useState('');
     const [isDeleting, setIsDeleting] = useState<string | null>(null);
     const [isPurging, setIsPurging] = useState(false);
     const [isCleaningStale, setIsCleaningStale] = useState(false);
+    const [actionBanner, setActionBanner] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
+
+    const hasPerm = (p: Permission) => {
+        if (isSuperAdmin) return true;
+        if (userRole?.isDisabled === true) return false;
+        const overrides = (authUser as any)?.permissionOverrides;
+        if (overrides && overrides[p] !== undefined) return Boolean(overrides[p]);
+        return Boolean(userRole?.permissions?.includes(p));
+    };
+    const hasDraftScopeAll = isSuperAdmin || hasPerm(Permission.SUBMISSIONS_VIEW_SCOPE_ALL) || hasPerm(Permission.MANAGE_SITES) || hasPerm('MANAGE_ALL_SITES' as Permission);
 
     // Build lookup set of candidates who already submitted (pending review or approved)
     const submittedIdentifierSet = useMemo(() => {
@@ -67,10 +79,10 @@ const AdminDraftsManagementPage: React.FC<AdminDraftsManagementPageProps> = ({
                 count += chunk.length;
             }
             await logSystemAction('DELETE', 'SUBMISSION', `Purged ${count} stale drafts of already-submitted personnel`);
-            alert(`Cleaned up ${count} stale draft(s)!`);
+            setActionBanner({ type: 'success', text: `Cleaned up ${count} stale draft(s)!` });
         } catch (err: any) {
             console.error("Clean stale drafts failed:", err);
-            alert(`Clean failed: ${err.message || err}`);
+            setActionBanner({ type: 'error', text: `Clean failed: ${err.message || err}` });
         } finally {
             setIsCleaningStale(false);
         }
@@ -83,16 +95,29 @@ const AdminDraftsManagementPage: React.FC<AdminDraftsManagementPageProps> = ({
         try {
             const res = await purgeAbandonedDrafts(30);
             await logSystemAction('DELETE', 'SUBMISSION', `Purged ${res.deletedCount} abandoned drafts older than 30 days`);
-            alert(`Purge complete! Deleted ${res.deletedCount} abandoned draft(s) older than 30 days.`);
+            setActionBanner({ type: 'success', text: `Purge complete! Deleted ${res.deletedCount} abandoned draft(s) older than 30 days.` });
         } catch (error: any) {
             console.error("Purge failed:", error);
-            alert(`Purge failed: ${error.message || error}`);
+            setActionBanner({ type: 'error', text: `Purge failed: ${error.message || error}` });
         } finally {
             setIsPurging(false);
         }
     };
 
-    const canDeleteDrafts = isSuperAdmin || Boolean(userRole?.permissions?.includes(Permission.DELETE_SUBMISSION));
+    const canDeleteDrafts = hasPerm(Permission.DELETE_SUBMISSION);
+
+    const getDraftSiteId = (draft: DraftSubmission): string => {
+        const src: any = draft.data || (draft as any).profileData || {};
+        const inner = src.data || src;
+        return String(
+            (draft as any).siteId ||
+            src.siteId ||
+            inner.siteId ||
+            inner['5f36ee22-a654-47f0-bd87-9f2dc1f8cc3d'] ||
+            inner['52ae217b-2602-4337-a1cd-a1f9bd36a4b0'] ||
+            ''
+        ).trim();
+    };
 
     const getDraftName = (draft: DraftSubmission) => {
         const src = draft.data || (draft as any).profileData || {};
@@ -127,6 +152,12 @@ const AdminDraftsManagementPage: React.FC<AdminDraftsManagementPageProps> = ({
     };
 
     const filteredDrafts = unsubmittedDrafts.filter(draft => {
+        // Fail-closed site scoping for site-restricted supervisors (UDF-AUD-264)
+        if (!hasDraftScopeAll) {
+            if (!allowedSiteIds || allowedSiteIds.length === 0) return false;
+            const draftSiteId = getDraftSiteId(draft);
+            if (!draftSiteId || !allowedSiteIds.includes(draftSiteId)) return false;
+        }
         const name = getDraftName(draft).toLowerCase();
         const id = draft.id.toLowerCase();
         return name.includes(searchTerm.toLowerCase()) || id.includes(searchTerm.toLowerCase());
@@ -141,7 +172,7 @@ const AdminDraftsManagementPage: React.FC<AdminDraftsManagementPageProps> = ({
             await logSystemAction('DELETE', 'SUBMISSION', `Permanently deleted onboarding draft ${id}`);
         } catch (error) {
             console.error("Failed to delete draft:", error);
-            alert("Error deleting draft. Please try again.");
+            setActionBanner({ type: 'error', text: "Error deleting draft. Please try again." });
         } finally {
             setIsDeleting(null);
         }
@@ -157,6 +188,12 @@ const AdminDraftsManagementPage: React.FC<AdminDraftsManagementPageProps> = ({
 
     return (
         <div className="p-0">
+            {actionBanner && (
+                <div className={`mb-4 p-3 rounded-lg text-sm font-medium border flex items-center justify-between ${actionBanner.type === 'success' ? 'bg-green-50 border-green-200 text-green-800' : 'bg-red-50 border-red-200 text-red-800'}`}>
+                    <span>{actionBanner.text}</span>
+                    <button type="button" onClick={() => setActionBanner(null)} className="text-xs font-bold underline ml-4">Dismiss</button>
+                </div>
+            )}
             <div className="mb-8 p-6 bg-white rounded-lg shadow-sm border border-gray-200">
                 <div className="flex justify-between items-center flex-wrap gap-4">
                     <div>

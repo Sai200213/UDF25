@@ -61,17 +61,29 @@ function writePage(route, html) {
 const FIREBASE_PROJECT_ID = 'hr-portal-unique-delta';
 const FIRESTORE_BASE = `https://firestore.googleapis.com/v1/projects/${FIREBASE_PROJECT_ID}/databases/(default)/documents`;
 
-async function fetchFirestore(path_) {
+function postFirestoreQuery(structuredQuery) {
   return new Promise((resolve, reject) => {
-    const url = `${FIRESTORE_BASE}/${path_}`;
-    https.get(url, (res) => {
+    const payload = JSON.stringify({ structuredQuery });
+    const req = https.request(`${FIRESTORE_BASE}:runQuery`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(payload)
+      }
+    }, (res) => {
       let body = '';
       res.on('data', c => body += c);
       res.on('end', () => {
+        if (res.statusCode && res.statusCode >= 400) {
+          return reject(new Error(`HTTP ${res.statusCode} for :runQuery: ${body}`));
+        }
         try { resolve(JSON.parse(body)); }
-        catch (e) { reject(new Error(`JSON parse error for ${url}: ${e.message}`)); }
+        catch (e) { reject(new Error(`JSON parse error for :runQuery: ${e.message}`)); }
       });
-    }).on('error', reject);
+    });
+    req.on('error', reject);
+    req.write(payload);
+    req.end();
   });
 }
 
@@ -101,23 +113,36 @@ function toISODate(dateStr) {
 
 async function fetchBlogPosts() {
   try {
-    console.log('  Fetching blog posts from Firestore...');
-    const data = await fetchFirestore('blog_posts?pageSize=100');
-    if (!data.documents) return [];
-    return data.documents.map(doc => {
-      const f = doc.fields || {};
-      return {
-        slug: firestoreValue(f.slug) || '',
-        title: firestoreValue(f.title) || '',
-        excerpt: firestoreValue(f.excerpt) || '',
-        content: firestoreValue(f.content) || '',
-        category: firestoreValue(f.category) || 'Security',
-        date: toISODate(firestoreValue(f.date)),
-        readTime: firestoreValue(f.readTime) || '5 min read',
-        imageUrl: firestoreValue(f.imageUrl) || '',
-        isPrivate: firestoreValue(f.isPrivate) || false,
-      };
-    }).filter(p => !p.isPrivate && p.title && p.title.trim() !== '');
+    console.log('  Fetching public blog posts from Firestore via runQuery...');
+    const rows = await postFirestoreQuery({
+      from: [{ collectionId: 'blog_posts' }],
+      where: {
+        fieldFilter: {
+          field: { fieldPath: 'isPrivate' },
+          op: 'EQUAL',
+          value: { booleanValue: false }
+        }
+      },
+      limit: 100
+    });
+    if (!Array.isArray(rows)) return [];
+    return rows
+      .filter(r => r && r.document && r.document.fields)
+      .map(r => {
+        const f = r.document.fields || {};
+        return {
+          slug: firestoreValue(f.slug) || '',
+          title: firestoreValue(f.title) || '',
+          excerpt: firestoreValue(f.excerpt) || '',
+          content: firestoreValue(f.content) || '',
+          category: firestoreValue(f.category) || 'Security',
+          date: toISODate(firestoreValue(f.date)),
+          readTime: firestoreValue(f.readTime) || '5 min read',
+          imageUrl: firestoreValue(f.imageUrl) || '',
+          isPrivate: firestoreValue(f.isPrivate) || false,
+        };
+      })
+      .filter(p => !p.isPrivate && p.title && p.title.trim() !== '');
   } catch (err) {
     console.warn('  Could not fetch blog posts from Firestore:', err.message);
     return [];
@@ -358,10 +383,9 @@ const staticPages = [
           <p>We use collected information to verify applicant identity, conduct background checks, facilitate onboarding and EPFO/ESIC enrollment, process monthly salary payments, track attendance, and improve website navigation and administrative efficiency. We do not sell personal data to third parties.</p>
         </section>
         <section style="margin-bottom: 30px;">
-          <h2>4. Third-Party Advertising &amp; Cookie Disclosure</h2>
-          <p>We work with authorized third-party advertising companies including Google AdSense and Google DoubleClick to serve advertisements when you visit our blog and portal. These advertising partners may use cookies, device identifiers, and web beacons to collect non-personal data (such as IP address, browser type, and general geographic location) to serve relevant advertisements based on your interests.</p>
-          <p>Google and other third-party vendors use advertising cookies to serve personalized ads based on your prior visits to our website or other websites on the internet. You may opt out of Google's personalized advertising by visiting Google Ads Settings at settings.google.com/ads. You can also opt out via optout.aboutads.info or the Network Advertising Initiative opt-out page at optout.networkadvertising.org.</p>
-          <p>We display a Cookie Consent Banner to allow visitors to accept or decline optional advertising cookies. Choosing "Decline Optional" prevents the deployment of optional tracking cookies from advertising partners. Essential cookies required for site operation (authentication, session management) are always active.</p>
+          <h2>4. Cookies &amp; Website Analytics</h2>
+          <p>We use essential and functional cookies strictly to maintain user authentication sessions and secure form submissions across our portals. We do not deploy third-party commercial advertising tracking cookies or ad networks.</p>
+          <p>No personal user information is shared or sold to commercial advertising networks or data brokers.</p>
         </section>
         <section style="margin-bottom: 30px;">
           <h2>5. Data Retention &amp; Security</h2>
@@ -417,25 +441,6 @@ const staticPages = [
           <a href="/privacy-policy" style="color: #2563eb; font-weight: bold;">Privacy Policy</a> |
           <a href="/contact" style="color: #2563eb; font-weight: bold;">Contact Us</a>
         </nav>
-      </main>
-    `
-  },
-  {
-    route: 'ad-demo',
-    title: 'Google AdSense Compliance Preview | UDF Online',
-    description: 'Google AdSense brand safety and ad unit compliance preview page for Unique Delta Force Pvt Ltd.',
-    canonical: 'https://udfonline.in/ad-demo',
-    lastmod: today,
-    priority: '0.1',
-    bodyContent: `
-      <main style="padding: 40px; max-width: 900px; margin: 0 auto; font-family: sans-serif; line-height: 1.8; color: #333;">
-        <header style="border-bottom: 2px solid #1e3a8a; padding-bottom: 20px; margin-bottom: 30px;">
-          <h1 style="color: #1e3a8a; margin: 0 0 10px 0;">Google AdSense Compliance &amp; Brand Safety</h1>
-          <p style="font-weight: bold; margin: 0;">Ad Unit Preview for Unique Delta Force Pvt Ltd</p>
-        </header>
-        <section style="margin-bottom: 30px;">
-          <p>This page demonstrates the Google AdSense ad unit layout and brand safety compliance standards for Unique Delta Force Pvt Ltd (Publisher ID: ca-pub-4069971667046129).</p>
-        </section>
       </main>
     `
   }
@@ -531,9 +536,14 @@ ${allEntries.map(e => `  <url>
 </urlset>
 `;
 
-  fs.writeFileSync(sitemapPath, xml, 'utf8');
-  fs.writeFileSync(distSitemapPath, xml, 'utf8');
-  console.log(`  Updated sitemap.xml with ${allEntries.length} URLs (${blogEntries.length} blog posts)`);
+  if (blogEntries.length > 0 || !fs.existsSync(sitemapPath)) {
+    fs.writeFileSync(sitemapPath, xml, 'utf8');
+    fs.writeFileSync(distSitemapPath, xml, 'utf8');
+    console.log(`  Updated sitemap.xml with ${allEntries.length} URLs (${blogEntries.length} blog posts)`);
+  } else {
+    fs.writeFileSync(distSitemapPath, fs.readFileSync(sitemapPath, 'utf8'), 'utf8');
+    console.log('  Preserved existing public/sitemap.xml (0 Firestore blog posts fetched in current environment)');
+  }
 }
 
 // ─── Main ─────────────────────────────────────────────────────────────────────

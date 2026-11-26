@@ -65,6 +65,7 @@ interface AdminInvitesPageProps {
   isSuperAdmin: boolean;
   userRole?: Role;
   sites: Site[];
+  allowedSiteIds?: string[];
   formSections: FormSection[];
   portalConfig: PortalConfig;
   setPortalConfig: React.Dispatch<React.SetStateAction<PortalConfig>>;
@@ -75,6 +76,7 @@ export const AdminInvitesPage: React.FC<AdminInvitesPageProps> = ({
   isSuperAdmin,
   userRole,
   sites,
+  allowedSiteIds,
   formSections,
   portalConfig,
   setPortalConfig
@@ -177,29 +179,56 @@ export const AdminInvitesPage: React.FC<AdminInvitesPageProps> = ({
   const canCreateInvites = hasPermission(Permission.INVITES_CREATE);
   const canViewInvites = hasPermission(Permission.INVITES_VIEW);
   const canEditInvite = isSuperAdmin || canManageSettings;
+  const hasInviteScopeAll = isSuperAdmin || hasPermission(Permission.INVITES_VIEW_SCOPE_ALL);
+  const effectiveAllowedSiteIds = useMemo(() => {
+    if (Array.isArray(allowedSiteIds)) return allowedSiteIds.filter(Boolean);
+    const managed = (authUser as any)?.sitesManaged;
+    return Array.isArray(managed) ? managed.filter(Boolean) : [];
+  }, [allowedSiteIds, authUser]);
+
+  const [inviteBanner, setInviteBanner] = useState<{ text: string; type: 'error' | 'success' } | null>(null);
+  const showInviteAlert = (text: string, type: 'error' | 'success' = 'error') => {
+    setInviteBanner({ text, type });
+    setTimeout(() => setInviteBanner(prev => (prev?.text === text ? null : prev)), 6000);
+  };
 
   useEffect(() => {
     if (activeTab === 'GENERATE' && !canCreateInvites) {
       setActiveTab(canViewInvites ? 'TRACKER' : 'CANDIDATES');
+    } else if (activeTab === 'TRACKER' && !canViewInvites) {
+      setActiveTab(canCreateInvites ? 'GENERATE' : 'CANDIDATES');
+    } else if (activeTab === 'CANDIDATES' && !canViewInvites) {
+      if (canCreateInvites) setActiveTab('GENERATE');
     }
   }, [activeTab, canCreateInvites, canViewInvites]);
 
-  // Active sites list
+  // Active sites list (kept global per user requirement: any staff can invite across sites - UDF-AUD-138)
   const activeSites = useMemo(() => sites.filter(s => s.status === 'Active'), [sites]);
+
+  const findDesignationField = useMemo(() => {
+    const jobSection = formSections?.find(s => s.name === "Job Details");
+    const directField = jobSection?.fields.find(f =>
+      f.id === 'db307195-cf54-4a6e-9056-f3974b050c4d' ||
+      f.label?.trim().toLowerCase() === "post of apply" ||
+      f.label?.trim().toLowerCase() === "designation"
+    );
+    if (directField) return directField;
+    return (formSections || [])
+      .flatMap(s => s.fields || [])
+      .find(f =>
+        f.id === 'db307195-cf54-4a6e-9056-f3974b050c4d' ||
+        f.label?.trim().toLowerCase() === "post of apply" ||
+        f.label?.trim().toLowerCase() === "designation"
+      );
+  }, [formSections]);
 
   // Common designations list
   const commonDesignations = useMemo(() => {
     if (portalConfig?.designations && portalConfig.designations.length > 0) {
       return portalConfig.designations;
     }
-    const jobSection = formSections?.find(s => s.name === "Job Details");
-    const designationField = jobSection?.fields.find(f =>
-      f.id === 'db307195-cf54-4a6e-9056-f3974b050c4d' ||
-      f.label.trim().toLowerCase() === "post of apply" ||
-      f.label.trim().toLowerCase() === "designation"
-    );
-    if (designationField?.options && designationField.options.length > 0) {
-      return designationField.options;
+    if (findDesignationField?.options && findDesignationField.options.length > 0) {
+      return findDesignationField.options;
     }
     return [
       'Console Operator',
@@ -212,7 +241,7 @@ export const AdminInvitesPage: React.FC<AdminInvitesPageProps> = ({
       'Operations Head',
       'Administrator'
     ];
-  }, [formSections, portalConfig]);
+  }, [findDesignationField, portalConfig]);
 
   // Filter designations list based on selected site
   const siteDesignations = useMemo(() => {
@@ -224,23 +253,16 @@ export const AdminInvitesPage: React.FC<AdminInvitesPageProps> = ({
       return selectedSite.allowedDesignations;
     }
 
-    // 2. Fallback: try to read from the Form Builder's designation field optionsMap
-    const jobSection = formSections?.find(s => s.name === "Job Details");
-    const designationField = jobSection?.fields.find(f =>
-      f.id === 'db307195-cf54-4a6e-9056-f3974b050c4d' ||
-      f.label.trim().toLowerCase() === "post of apply" ||
-      f.label.trim().toLowerCase() === "designation"
-    );
-
-    if (designationField?.optionsMap) {
-      const mapped = designationField.optionsMap[selectedSite.id] || designationField.optionsMap[selectedSite.name];
+    // 2. Fallback: try to read from the Form Builder's designation field optionsMap across sections (UDF-AUD-138)
+    if (findDesignationField?.optionsMap) {
+      const mapped = findDesignationField.optionsMap[selectedSite.id] || findDesignationField.optionsMap[selectedSite.name];
       if (mapped && mapped.length > 0) {
         return mapped;
       }
     }
  
     return commonDesignations;
-  }, [selectedSiteId, sites, formSections, commonDesignations]);
+  }, [selectedSiteId, sites, findDesignationField, commonDesignations]);
 
   // Filter designations list based on selected site for editing
   const editSiteDesignations = useMemo(() => {
@@ -251,15 +273,8 @@ export const AdminInvitesPage: React.FC<AdminInvitesPageProps> = ({
       return selectedSite.allowedDesignations;
     }
 
-    const jobSection = formSections?.find(s => s.name === "Job Details");
-    const designationField = jobSection?.fields.find(f =>
-      f.id === 'db307195-cf54-4a6e-9056-f3974b050c4d' ||
-      f.label.trim().toLowerCase() === "post of apply" ||
-      f.label.trim().toLowerCase() === "designation"
-    );
-
-    if (designationField?.optionsMap) {
-      const mapped = designationField.optionsMap[selectedSite.id] || designationField.optionsMap[selectedSite.name];
+    if (findDesignationField?.optionsMap) {
+      const mapped = findDesignationField.optionsMap[selectedSite.id] || findDesignationField.optionsMap[selectedSite.name];
       if (mapped && mapped.length > 0) {
         return mapped;
       }
@@ -302,150 +317,161 @@ export const AdminInvitesPage: React.FC<AdminInvitesPageProps> = ({
     if (!authUser || !canViewInvites) return;
 
     setLoadingInvites(true);
-    let qRef = query(collection(db, 'referral_invites'));
-    
-    // Non-superadmins only see their own referral links
-    if (!isSuperAdmin && !hasPermission(Permission.INVITES_VIEW_ALL) && !hasPermission(Permission.INVITES_MANAGE)) {
-      const creatorUid = auth.currentUser?.uid || authUser.id;
-      qRef = query(collection(db, 'referral_invites'), where('createdBy', '==', creatorUid));
-    }
+    const creatorUid = auth.currentUser?.uid || authUser.id;
+    const canViewAllStaffInvites = isSuperAdmin || hasPermission(Permission.INVITES_VIEW_ALL) || hasPermission(Permission.INVITES_MANAGE);
 
-    const unsubscribe = onSnapshot(qRef, (snapshot) => {
-      const invitesList: ReferralInvite[] = [];
-      snapshot.forEach((docSnap) => {
-        invitesList.push({
+    // Site creation remains global (all activeSites), while team tracker viewing respects INVITES_VIEW_SCOPE_ALL + allowedSiteIds (UDF-AUD-138)
+    if (canViewAllStaffInvites && hasInviteScopeAll) {
+      const qRef = query(collection(db, 'referral_invites'));
+      const unsubscribe = onSnapshot(qRef, (snapshot) => {
+        const invitesList: ReferralInvite[] = snapshot.docs.map((docSnap) => ({
           id: docSnap.id,
           ...docSnap.data()
-        } as ReferralInvite);
+        } as ReferralInvite));
+        invitesList.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+        setInvites(invitesList);
+        setLoadingInvites(false);
+      }, (err) => {
+        log.error('Error fetching referral invites:', err);
+        setLoadingInvites(false);
       });
-      // Sort by newest first
+      return () => unsubscribe();
+    }
+
+    const bucketMaps = new Map<string, Map<string, ReferralInvite>>();
+    const publishMergedInvites = () => {
+      const merged = new Map<string, ReferralInvite>();
+      bucketMaps.forEach((m) => m.forEach((val, key) => merged.set(key, val)));
+      const invitesList = Array.from(merged.values());
       invitesList.sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
       setInvites(invitesList);
       setLoadingInvites(false);
-    }, (err) => {
-      log.error('Error fetching referral invites:', err);
-      setLoadingInvites(false);
-    });
+    };
 
-    return () => unsubscribe();
-  }, [authUser, isSuperAdmin, userRole]);
+    const unsubs: Array<() => void> = [];
+    const subscribeBucket = (bucketKey: string, qRef: any) => {
+      bucketMaps.set(bucketKey, new Map());
+      unsubs.push(onSnapshot(qRef, (snapshot: any) => {
+        const nextMap = new Map<string, ReferralInvite>();
+        snapshot.forEach((docSnap: any) => {
+          nextMap.set(docSnap.id, { id: docSnap.id, ...docSnap.data() } as ReferralInvite);
+        });
+        bucketMaps.set(bucketKey, nextMap);
+        publishMergedInvites();
+      }, (err: any) => {
+        log.error(`Error fetching referral invites (${bucketKey}):`, err);
+        setLoadingInvites(false);
+      }));
+    };
+
+    // Creator can always see their own cross-site referral links
+    subscribeBucket('own', query(collection(db, 'referral_invites'), where('createdBy', '==', creatorUid)));
+
+    if (canViewAllStaffInvites && !hasInviteScopeAll && effectiveAllowedSiteIds.length > 0) {
+      for (let i = 0; i < effectiveAllowedSiteIds.length; i += 30) {
+        const chunk = effectiveAllowedSiteIds.slice(i, i + 30);
+        subscribeBucket(`site_${i}`, query(collection(db, 'referral_invites'), where('siteId', 'in', chunk)));
+      }
+    }
+
+    return () => {
+      unsubs.forEach(u => u());
+    };
+  }, [authUser, isSuperAdmin, userRole, hasInviteScopeAll, effectiveAllowedSiteIds]);
 
   // Listen to Referred Employees and Submissions
   useEffect(() => {
     if (!authUser || !canViewInvites) return;
 
     setLoadingEmployees(true);
-    let qEmp;
-    let qSub;
-    if (isSuperAdmin || hasPermission(Permission.INVITES_VIEW_ALL) || hasPermission(Permission.INVITES_MANAGE)) {
-      // Avoid compound inequality query crashes; query directly and filter in memory (scoped for branch supervisors)
-      if (!isSuperAdmin && sites && sites.length > 0 && sites.length < 24) {
-        const siteIds = sites.map(s => s.id);
-        qEmp = query(collection(db, 'employees'), where('currentSiteId', 'in', siteIds.slice(0, 30)), limit(250));
-        qSub = query(collection(db, 'onboarding_submissions'), where('siteId', 'in', siteIds.slice(0, 30)), limit(250));
-      } else {
-        qEmp = query(collection(db, 'employees'), where('recruitedBy', '!=', null), limit(250));
-        qSub = query(collection(db, 'onboarding_submissions'), where('recruitedBy', '!=', null), limit(250));
-      }
-    } else {
-      const creatorId = auth.currentUser?.uid || authUser.id;
-      const targetRecruiterIds = Array.from(new Set([authUser.id, creatorId, (authUser as any)?.username])).filter(Boolean);
-      // Clean equality-only query requiring no composite index
-      qEmp = query(collection(db, 'employees'), where('recruitedBy', 'in', targetRecruiterIds.slice(0, 10)), limit(250));
-      qSub = query(collection(db, 'onboarding_submissions'), where('recruitedBy', 'in', targetRecruiterIds.slice(0, 10)), limit(250));
-    }
+    const creatorId = auth.currentUser?.uid || authUser.id;
+    const canViewAllStaffInvites = isSuperAdmin || hasPermission(Permission.INVITES_VIEW_ALL) || hasPermission(Permission.INVITES_MANAGE);
 
-    let latestEmployees: any[] = [];
-    let latestSubmissions: any[] = [];
+    const empBuckets = new Map<string, Map<string, any>>();
+    const subBuckets = new Map<string, Map<string, any>>();
 
     const mergeCandidates = () => {
+      const mergedEmps = new Map<string, any>();
+      empBuckets.forEach(m => m.forEach((val, key) => mergedEmps.set(key, val)));
+      const mergedSubs = new Map<string, any>();
+      subBuckets.forEach(m => m.forEach((val, key) => mergedSubs.set(key, val)));
+
       const combined: any[] = [];
       const seenIds = new Set<string>();
 
-      // 1. Add approved employees first
-      for (const emp of latestEmployees) {
+      mergedEmps.forEach((emp) => {
         combined.push(emp);
         seenIds.add(emp.id);
         if (emp.portalId) seenIds.add(emp.portalId);
         if (emp.employeeId) seenIds.add(emp.employeeId);
         if (emp.submissionId) seenIds.add(emp.submissionId);
-      }
+      });
 
-      // 2. Add pending onboarding submissions that aren't approved into employees
-      for (const sub of latestSubmissions) {
+      mergedSubs.forEach((sub) => {
         if (!seenIds.has(sub.id) && !seenIds.has(sub.employeeId) && !seenIds.has(sub.portalId)) {
           combined.push({
             ...sub,
             isActive: sub.status === 'Approved'
           });
         }
-      }
+      });
 
       setReferredEmployees(combined);
       setLoadingEmployees(false);
     };
 
-    const unsubEmp = onSnapshot(qEmp, (snapshot) => {
-      const employeesList: any[] = [];
-      snapshot.forEach((docSnap) => {
-        const data = docSnap.data();
-        const hasInvite = Boolean(data.inviteId);
-        
-        if (!isSuperAdmin && !hasPermission(Permission.INVITES_VIEW_ALL) && !hasPermission(Permission.INVITES_MANAGE)) {
-          const creatorId = auth.currentUser?.uid || authUser.id;
-          const isMine = data.recruitedBy === authUser.id || 
-                         data.recruitedBy === creatorId || 
-                         data.recruitedBy === (authUser as any)?.username ||
-                         (hasInvite && (data.inviteCreatedBy === authUser.id || data.inviteCreatedBy === creatorId));
-          if (isMine) {
-            employeesList.push({ id: docSnap.id, ...data });
+    const unsubs: Array<() => void> = [];
+    const subscribeCandidateStream = (
+      bucketStore: Map<string, Map<string, any>>,
+      bucketKey: string,
+      qRef: any,
+      isPersonalBucket: boolean,
+      label: string
+    ) => {
+      bucketStore.set(bucketKey, new Map());
+      unsubs.push(onSnapshot(qRef, (snapshot: any) => {
+        const nextMap = new Map<string, any>();
+        snapshot.forEach((docSnap: any) => {
+          const data = docSnap.data();
+          const hasInvite = Boolean(data.inviteId);
+          if (isPersonalBucket) {
+            const isMine = data.recruitedBy === authUser.id ||
+                           data.recruitedBy === creatorId ||
+                           data.recruitedBy === (authUser as any)?.username ||
+                           (hasInvite && (data.inviteCreatedBy === authUser.id || data.inviteCreatedBy === creatorId));
+            if (isMine) nextMap.set(docSnap.id, { id: docSnap.id, ...data });
+          } else if (hasInvite || data.recruitedBy) {
+            nextMap.set(docSnap.id, { id: docSnap.id, ...data });
           }
-        } else {
-          if (hasInvite || data.recruitedBy) {
-            employeesList.push({ id: docSnap.id, ...data });
-          }
-        }
-      });
-      latestEmployees = employeesList;
-      mergeCandidates();
-    }, (err) => {
-      log.error('Error fetching referred employees:', err);
-      setLoadingEmployees(false);
-    });
+        });
+        bucketStore.set(bucketKey, nextMap);
+        mergeCandidates();
+      }, (err: any) => {
+        log.error(`Error fetching ${label} (${bucketKey}):`, err);
+        setLoadingEmployees(false);
+      }));
+    };
 
-    const unsubSub = onSnapshot(qSub, (snapshot) => {
-      const submissionsList: any[] = [];
-      snapshot.forEach((docSnap) => {
-        const data = docSnap.data();
-        const hasInvite = Boolean(data.inviteId);
-        
-        if (!isSuperAdmin && !hasPermission(Permission.INVITES_VIEW_ALL) && !hasPermission(Permission.INVITES_MANAGE)) {
-          const creatorId = auth.currentUser?.uid || authUser.id;
-          const isMine = data.recruitedBy === authUser.id || 
-                         data.recruitedBy === creatorId || 
-                         data.recruitedBy === (authUser as any)?.username ||
-                         (hasInvite && (data.inviteCreatedBy === authUser.id || data.inviteCreatedBy === creatorId));
-          if (isMine) {
-            submissionsList.push({ id: docSnap.id, ...data });
-          }
-        } else {
-          if (hasInvite || data.recruitedBy) {
-            submissionsList.push({ id: docSnap.id, ...data });
-          }
+    if (canViewAllStaffInvites && hasInviteScopeAll) {
+      subscribeCandidateStream(empBuckets, 'all', query(collection(db, 'employees'), where('recruitedBy', '!=', null), limit(250)), false, 'referred employees');
+      subscribeCandidateStream(subBuckets, 'all', query(collection(db, 'onboarding_submissions'), where('recruitedBy', '!=', null), limit(250)), false, 'referred submissions');
+    } else {
+      subscribeCandidateStream(empBuckets, 'own', query(collection(db, 'employees'), where('recruitedBy', '==', creatorId), limit(250)), true, 'referred employees');
+      subscribeCandidateStream(subBuckets, 'own', query(collection(db, 'onboarding_submissions'), where('recruitedBy', '==', creatorId), limit(250)), true, 'referred submissions');
+
+      if (canViewAllStaffInvites && !hasInviteScopeAll && effectiveAllowedSiteIds.length > 0) {
+        for (let i = 0; i < effectiveAllowedSiteIds.length; i += 30) {
+          const chunk = effectiveAllowedSiteIds.slice(i, i + 30);
+          subscribeCandidateStream(empBuckets, `site_${i}`, query(collection(db, 'employees'), where('currentSiteId', 'in', chunk), limit(250)), false, 'referred employees');
+          subscribeCandidateStream(subBuckets, `site_${i}`, query(collection(db, 'onboarding_submissions'), where('siteId', 'in', chunk), limit(250)), false, 'referred submissions');
         }
-      });
-      latestSubmissions = submissionsList;
-      mergeCandidates();
-    }, (err) => {
-      log.error('Error fetching referred submissions:', err);
-      setLoadingEmployees(false);
-    });
+      }
+    }
 
     return () => {
-      unsubEmp();
-      unsubSub();
+      unsubs.forEach(u => u());
     };
-  }, [authUser, isSuperAdmin, userRole]);
+  }, [authUser, isSuperAdmin, userRole, hasInviteScopeAll, effectiveAllowedSiteIds]);
 
   // Generate Invite URL helper (points to candidate main site domain)
   const getInviteUrl = (inviteId: string) => {
@@ -467,30 +493,35 @@ export const AdminInvitesPage: React.FC<AdminInvitesPageProps> = ({
   const handleGenerateInvite = async () => {
     if (!authUser) return;
     if (!isSuperAdmin && !hasPermission(Permission.INVITES_CREATE)) {
-      alert('You do not have permission to generate referral links.');
+      showInviteAlert('You do not have permission to generate referral links.');
       return;
     }
     if (!selectedSiteId) {
-      alert('Please select a site.');
+      showInviteAlert('Please select a site.');
       return;
     }
     if (!designation) {
-      alert('Please enter or select a designation.');
+      showInviteAlert('Please enter or select a designation.');
       return;
     }
     if (!isReusable && phoneNumberLock && !lockedPhoneNumber) {
-      alert('Please enter a phone number to lock.');
+      showInviteAlert('Please enter a phone number to lock.');
       return;
     }
 
     const targetSite = sites.find(s => s.id === selectedSiteId);
     const siteName = targetSite ? targetSite.name : 'Unknown Site';
 
-    // Calculate expiry
+    // Calculate expiry with future-date validation (UDF-AUD-291)
     let expiresAt: string | null = null;
     if (!isReusable && hasExpiry) {
       if (expiryDays === 'custom' && customExpiryDate) {
-        expiresAt = new Date(customExpiryDate).toISOString();
+        const parsedCustom = new Date(customExpiryDate);
+        if (isNaN(parsedCustom.getTime()) || parsedCustom.getTime() <= Date.now()) {
+          showInviteAlert('Custom expiry date must be in the future.');
+          return;
+        }
+        expiresAt = parsedCustom.toISOString();
       } else {
         const days = parseInt(expiryDays, 10) || 7;
         const expiryDate = new Date();
@@ -502,8 +533,9 @@ export const AdminInvitesPage: React.FC<AdminInvitesPageProps> = ({
     // Auto generate UUID for the invite link
     const inviteId = doc(collection(db, 'referral_invites')).id;
 
+    const creatorUid = auth.currentUser?.uid || authUser.id || 'unknown';
     const newInvite: Omit<ReferralInvite, 'id'> = {
-      createdBy: authUser.id || auth.currentUser?.uid || 'unknown',
+      createdBy: creatorUid,
       createdByName: authUser.name || authUser.id,
       createdAt: new Date().toISOString(),
       expiresAt: isReusable ? null : (hasPermission(Permission.INVITES_SET_EXPIRY) ? expiresAt : null),
@@ -592,14 +624,22 @@ export const AdminInvitesPage: React.FC<AdminInvitesPageProps> = ({
   const handleSaveReactivation = async () => {
     if (!inviteToReactivate) return;
     if (!isSuperAdmin && !hasPermission(Permission.INVITES_REACTIVATE)) {
-      alert('You do not have permission to reactivate invites.');
+      showInviteAlert('You do not have permission to reactivate invites.');
       return;
     }
-    setIsSavingReactivation(true);
+    if (!inviteToReactivate.isReusable && (inviteToReactivate.joined || 0) >= 1) {
+      showInviteAlert('This single-use invite has already been used by an applicant. Please generate a fresh link.');
+      return;
+    }
 
     let expiresAt: string | null = null;
     if (reactivateExpiryDays === 'custom' && reactivateCustomExpiryDate) {
-      expiresAt = new Date(reactivateCustomExpiryDate).toISOString();
+      const parsedReactivate = new Date(reactivateCustomExpiryDate);
+      if (isNaN(parsedReactivate.getTime()) || parsedReactivate.getTime() <= Date.now()) {
+        showInviteAlert('Custom reactivation expiry date must be in the future.');
+        return;
+      }
+      expiresAt = parsedReactivate.toISOString();
     } else {
       const days = parseInt(reactivateExpiryDays, 10) || 7;
       const expiryDate = new Date();
@@ -607,18 +647,19 @@ export const AdminInvitesPage: React.FC<AdminInvitesPageProps> = ({
       expiresAt = expiryDate.toISOString();
     }
 
+    setIsSavingReactivation(true);
     try {
       await updateDoc(doc(db, 'referral_invites', inviteToReactivate.id), {
         status: 'Active',
-        expiresAt: expiresAt,
-        ...((!inviteToReactivate.isReusable && (inviteToReactivate.joined || 0) >= 1) ? { isReusable: true } : {})
+        expiresAt: expiresAt
       });
       await logSystemAction('STATUS_CHANGE', 'INVITES', `Reactivated referral invite link ${inviteToReactivate.id} (${inviteToReactivate.siteName})`);
+      showInviteAlert('Referral invite link reactivated.', 'success');
       setIsReactivateModalOpen(false);
       setInviteToReactivate(null);
     } catch (err) {
       log.error('Error reactivating invite:', err);
-      alert('Failed to reactivate referral link. Please try again.');
+      showInviteAlert('Failed to reactivate referral link. Please try again.');
     } finally {
       setIsSavingReactivation(false);
     }
@@ -627,7 +668,7 @@ export const AdminInvitesPage: React.FC<AdminInvitesPageProps> = ({
   // Revoke invitation link
   const handleRevokeInvite = async (inviteId: string) => {
     if (!isSuperAdmin && !hasPermission(Permission.INVITES_DELETE)) {
-      alert('You do not have permission to revoke invites.');
+      showInviteAlert('You do not have permission to revoke invites.');
       return;
     }
     try {
@@ -635,10 +676,11 @@ export const AdminInvitesPage: React.FC<AdminInvitesPageProps> = ({
         status: 'Revoked'
       });
       await logSystemAction('DELETE', 'INVITES', `Revoked referral invite link ${inviteId}`);
+      showInviteAlert('Referral link revoked.', 'success');
       setRevokingId(null);
     } catch (err) {
       log.error('Error revoking invite:', err);
-      alert('Failed to revoke referral link. Please try again.');
+      showInviteAlert('Failed to revoke referral link. Please try again.');
     }
   };
 
@@ -672,31 +714,31 @@ export const AdminInvitesPage: React.FC<AdminInvitesPageProps> = ({
   const handleSaveEditInvite = async () => {
     if (!inviteToEdit) return;
     if (!isSuperAdmin && !hasPermission(Permission.INVITES_EDIT)) {
-      alert('You do not have permission to edit invites.');
+      showInviteAlert('You do not have permission to edit invites.');
       return;
     }
     if (!editSiteId) {
-      alert('Please select a site.');
+      showInviteAlert('Please select a site.');
       return;
     }
     if (!editDesignation) {
-      alert('Please enter or select a designation.');
+      showInviteAlert('Please enter or select a designation.');
       return;
     }
     if (!editIsReusable && editPhoneLock && !editLockedPhone) {
-      alert('Please enter a phone number to lock.');
+      showInviteAlert('Please enter a phone number to lock.');
       return;
     }
-
-    setIsSavingEdit(true);
-
-    const targetSite = sites.find(s => s.id === editSiteId);
-    const siteName = targetSite ? targetSite.name : 'Unknown Site';
 
     let expiresAt: string | null = null;
     if (!editIsReusable && editHasExpiry) {
       if (editExpiryDays === 'custom' && editCustomExpiryDate) {
-        expiresAt = new Date(editCustomExpiryDate).toISOString();
+        const parsedEditDate = new Date(editCustomExpiryDate);
+        if (isNaN(parsedEditDate.getTime()) || parsedEditDate.getTime() <= Date.now()) {
+          showInviteAlert('Custom expiry date must be in the future.');
+          return;
+        }
+        expiresAt = parsedEditDate.toISOString();
       } else {
         const days = parseInt(editExpiryDays, 10) || 7;
         const expiryDate = new Date();
@@ -704,6 +746,11 @@ export const AdminInvitesPage: React.FC<AdminInvitesPageProps> = ({
         expiresAt = expiryDate.toISOString();
       }
     }
+
+    setIsSavingEdit(true);
+
+    const targetSite = sites.find(s => s.id === editSiteId);
+    const siteName = targetSite ? targetSite.name : 'Unknown Site';
 
     const updatedData: Partial<ReferralInvite> = {
       siteId: editSiteId,
@@ -725,15 +772,27 @@ export const AdminInvitesPage: React.FC<AdminInvitesPageProps> = ({
     try {
       await updateDoc(doc(db, 'referral_invites', inviteToEdit.id), updatedData);
       await logSystemAction('UPDATE', 'INVITES', `Updated referral invite configuration for ${inviteToEdit.id} (${siteName})`);
+      showInviteAlert('Referral link updated.', 'success');
       setIsEditModalOpen(false);
       setInviteToEdit(null);
     } catch (err) {
       log.error('Error saving updated invite:', err);
-      alert('Failed to update referral link. Please try again.');
+      showInviteAlert('Failed to update referral link. Please try again.');
     } finally {
       setIsSavingEdit(false);
     }
   };
+
+  const scopedViewSites = useMemo(() => {
+    if (hasInviteScopeAll) return sites;
+    const allowedSet = new Set(effectiveAllowedSiteIds);
+    invites.forEach(inv => { if (inv.siteId) allowedSet.add(inv.siteId); });
+    referredEmployees.forEach(c => {
+      const sid = c.currentSiteId || c.siteId || c.profileData?.siteId || c.formData?.siteId;
+      if (sid) allowedSet.add(sid);
+    });
+    return sites.filter(s => allowedSet.has(s.id));
+  }, [hasInviteScopeAll, sites, effectiveAllowedSiteIds, invites, referredEmployees]);
 
   // Filtered lists
   const filteredInvites = useMemo(() => {
@@ -797,6 +856,19 @@ export const AdminInvitesPage: React.FC<AdminInvitesPageProps> = ({
           </p>
         </div>
       </div>
+
+      {inviteBanner && (
+        <div className={`mb-6 px-4 py-3 rounded-xl border text-sm font-semibold flex items-center justify-between ${
+          inviteBanner.type === 'success'
+            ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
+            : 'bg-red-50 border-red-200 text-red-800'
+        }`}>
+          <span>{inviteBanner.text}</span>
+          <button type="button" onClick={() => setInviteBanner(null)} className="ml-3 opacity-70 hover:opacity-100">
+            <X size={16} />
+          </button>
+        </div>
+      )}
 
       {/* Tabs navigation */}
       <div className="flex flex-wrap gap-2 mb-8 bg-gray-100/80 p-1.5 rounded-xl border border-gray-200 w-fit">
@@ -1181,7 +1253,7 @@ export const AdminInvitesPage: React.FC<AdminInvitesPageProps> = ({
                   className="px-3 py-2 border border-gray-200 rounded-xl text-xs bg-white text-gray-600 shadow-sm focus:outline-none focus:ring-1 focus:ring-emerald-500"
                 >
                   <option value="ALL">All Sites</option>
-                  {sites.map(site => (
+                  {scopedViewSites.map(site => (
                     <option key={site.id} value={site.id}>{site.name}</option>
                   ))}
                 </select>
@@ -1403,7 +1475,7 @@ export const AdminInvitesPage: React.FC<AdminInvitesPageProps> = ({
                   className="px-3 py-2 border border-gray-200 rounded-xl text-xs bg-white text-gray-600 shadow-sm focus:outline-none focus:ring-1 focus:ring-emerald-500"
                 >
                   <option value="ALL">All Sites</option>
-                  {sites.map(site => (
+                  {scopedViewSites.map(site => (
                     <option key={site.id} value={site.id}>{site.name}</option>
                   ))}
                 </select>

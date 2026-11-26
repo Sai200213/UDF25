@@ -18,7 +18,6 @@ import {
 } from 'lucide-react';
 import PublicHeader from './common/PublicHeader';
 import PublicFooter from './common/PublicFooter';
-import AdSenseUnit from './common/AdSenseUnit';
 import AttendanceCalendar from './employee/AttendanceCalendar';
 import { getUserStreak, updateOrCreateStreak, submitComplaint, createRewardRedemption, UserStreak, getLocalDateString } from '../src/services/engagementService';
 import { db, functions } from '../src/firebase/config';
@@ -49,6 +48,8 @@ const BlogDashboardPage: React.FC = () => {
 
     // Reward redemption state
     const [redemptionSuccess, setRedemptionSuccess] = useState<string | null>(null);
+    const [rewardError, setRewardError] = useState<string | null>(null);
+    const [leaderboardRows, setLeaderboardRows] = useState<Array<{ name: string; site: string; points: number; isCurrentUser?: boolean }>>([]);
 
     // Dynamic point rules state
     const [gamificationRules, setGamificationRules] = useState({
@@ -120,6 +121,10 @@ const BlogDashboardPage: React.FC = () => {
                     correctAnswer: activeQuiz.correctAnswer,
                     explanation: activeQuiz.explanation || 'Please prioritize site security and check supervisor commands.'
                 });
+            }
+            const res = await httpsCallable<void, { leaderboard?: Array<{ name: string; site: string; points: number; isCurrentUser?: boolean }> }>(functions, 'getEngagementLeaderboardServer')().catch(() => null);
+            if (res?.data?.leaderboard && Array.isArray(res.data.leaderboard) && res.data.leaderboard.length > 0) {
+                setLeaderboardRows(res.data.leaderboard);
             }
         } catch (err) {
             console.error("Failed to load gamification and quiz settings:", err);
@@ -224,13 +229,14 @@ const BlogDashboardPage: React.FC = () => {
 
     // Handle reward claiming
     const claimReward = async (item: string, cost: number) => {
+        setRewardError(null);
         if (points < cost) {
-            alert("Insufficient points for this reward.");
+            setRewardError("Insufficient points for this reward.");
             return;
         }
 
         if (!userId) {
-            alert("Please log in to claim rewards.");
+            setRewardError("Please log in to claim rewards.");
             return;
         }
 
@@ -241,17 +247,17 @@ const BlogDashboardPage: React.FC = () => {
                 setRedemptionSuccess(item);
                 setTimeout(() => setRedemptionSuccess(null), 5000);
             } else {
-                alert("Reward redemption failed or insufficient points balance.");
+                setRewardError("Reward redemption failed or insufficient points balance.");
             }
         } catch (err) {
             console.error("Failed to update points after redemption:", err);
-            alert("An error occurred while claiming reward. Please try again.");
+            setRewardError("An error occurred while claiming reward. Please try again.");
         }
     };
 
-    const leaderboard = [
-        { name: userName || 'You', site: "Active Station", points: points, isCurrentUser: true }
-    ];
+    const leaderboard = leaderboardRows.length > 0
+        ? leaderboardRows
+        : [{ name: userName || 'You', site: "Active Station", points: points, isCurrentUser: true }];
 
     const rewardsList = useMemo(() => {
         const icons = [
@@ -280,11 +286,6 @@ const BlogDashboardPage: React.FC = () => {
 
             {/* Main Content Hub */}
             <div className="flex-1 max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 w-full">
-                
-                {/* Ad Space (Top) */}
-                <div className="mb-8">
-                    <AdSenseUnit slot="7777777777" format="horizontal" />
-                </div>
 
                 {!user || user.type !== 'Employee' ? (
                     /* Unauthorized view - Call to log in */
@@ -488,6 +489,12 @@ const BlogDashboardPage: React.FC = () => {
                                         </div>
                                     </div>
 
+                                    {rewardError && (
+                                        <div className="mb-4 bg-red-50 border border-red-200 text-red-700 p-3 rounded-xl text-[10px] font-bold flex items-center justify-between gap-2">
+                                            <span>{rewardError}</span>
+                                            <button type="button" onClick={() => setRewardError(null)} className="font-bold opacity-70 hover:opacity-100">✕</button>
+                                        </div>
+                                    )}
                                     {redemptionSuccess && (
                                         <div className="mb-4 bg-emerald-50 border border-emerald-200 text-emerald-800 p-3 rounded-xl text-[10px] font-bold flex items-center gap-2">
                                             <CheckCircle2 size={14} />
@@ -585,11 +592,6 @@ const BlogDashboardPage: React.FC = () => {
                         </div>
                     </div>
                 )}
-
-                {/* Ad Space (Bottom) */}
-                <div className="mt-8">
-                    <AdSenseUnit slot="8888888888" format="horizontal" />
-                </div>
             </div>
 
             <PublicFooter />

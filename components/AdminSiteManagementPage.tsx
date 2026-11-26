@@ -66,13 +66,15 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
   const [viewType, setViewType] = useState<'cards' | 'hierarchy'>('cards');
   const [showSubUnitsForSite, setShowSubUnitsForSite] = useState<string | null>(null);
 
-  // Super Admin or roles with site management permissions can create and manage sites (UDF-AUD-50)
+  // Super Admin or roles with site management permissions can create and manage sites (UDF-AUD-50, 478)
   const hasManagePerm = Boolean(isSuperAdmin) ||
     (!userRole?.isDisabled && (
       Boolean(userRole?.permissions?.includes(Permission.SITES_MANAGE)) ||
       Boolean(userRole?.permissions?.includes(Permission.MANAGE_SITES)) ||
       Boolean((userRole?.permissions as any)?.includes('MANAGE_ALL_SITES'))
     ));
+  const hasEditInfoPerm = hasManagePerm ||
+    (!userRole?.isDisabled && Boolean(userRole?.permissions?.includes(Permission.SITES_EDIT_INFO)));
 
   // Fetch headcounts on load
   React.useEffect(() => {
@@ -648,16 +650,20 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
                           <button onClick={() => setShowSubUnitsForSite(null)} className="text-gray-400 hover:text-gray-600"><X size={12} /></button>
                         </div>
                         <div className="space-y-1.5 max-h-40 overflow-y-auto pr-1 custom-scrollbar">
-                          {(!site.subUnits || site.subUnits.length === 0) ? (
-                            <p className="text-[10px] text-gray-400 italic">No sub-units defined.</p>
-                          ) : (
-                            site.subUnits.map(unit => (
+                          {(() => {
+                            const visiblePopoverUnits = isSuperAdmin
+                              ? (site.subUnits || [])
+                              : (site.subUnits || []).filter(u => u.status === 'Active');
+                            if (visiblePopoverUnits.length === 0) {
+                              return <p className="text-[10px] text-gray-400 italic">No active sub-units defined.</p>;
+                            }
+                            return visiblePopoverUnits.map(unit => (
                               <div key={unit.id} className="flex items-center justify-between bg-white px-2 py-1.5 rounded-md border border-blue-50 shadow-sm">
                                 <span className={`text-xs font-bold ${unit.status === 'Inactive' ? 'text-gray-400 line-through' : 'text-slate-700'}`}>{unit.name}</span>
                                 {unit.code && <span className="text-[10px] bg-slate-100 text-slate-500 px-1.5 py-0.5 rounded font-mono uppercase">{unit.code}</span>}
                               </div>
-                            ))
-                          )}
+                            ));
+                          })()}
                         </div>
                       </div>
                     )}
@@ -685,7 +691,7 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
                       >
                         <Users size={16} className="mr-2" /> View Personnel
                       </Button>
-                      {hasManagePerm && (
+                      {(hasManagePerm || hasEditInfoPerm) && (
                         <div className="flex gap-2">
                           <Button
                             variant="ghost"
@@ -698,27 +704,31 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
                           >
                             <Edit3 size={14} className="mr-1.5" /> Edit
                           </Button>
-                          <Button
-                            variant="ghost"
-                            size="sm"
-                            className={`p-2 border border-gray-100 ${site.status === 'Active' ? 'text-gray-400 hover:text-red-500' : 'text-green-500 hover:bg-green-50'}`}
-                            onClick={() => toggleSiteStatus(site.id)}
-                            title={site.status === 'Active' ? "Deactivate Site" : "Activate Site"}
-                          >
-                            <Power size={14} />
-                          </Button>
-                          {isSuperAdmin && count === 0 && (
-                            <Button
-                              variant="ghost"
-                              size="sm"
-                              className="p-2 text-red-500 hover:bg-red-50 border border-gray-100"
-                              onClick={() => {
-                                setSiteToDelete(site);
-                                setIsDeleteConfirmOpen(true);
-                              }}
-                            >
-                              <Trash2 size={14} />
-                            </Button>
+                          {hasManagePerm && (
+                            <>
+                              <Button
+                                variant="ghost"
+                                size="sm"
+                                className={`p-2 border border-gray-100 ${site.status === 'Active' ? 'text-gray-400 hover:text-red-500' : 'text-green-500 hover:bg-green-50'}`}
+                                onClick={() => toggleSiteStatus(site.id)}
+                                title={site.status === 'Active' ? "Deactivate Site" : "Activate Site"}
+                              >
+                                <Power size={14} />
+                              </Button>
+                              {isSuperAdmin && count === 0 && (
+                                <Button
+                                  variant="ghost"
+                                  size="sm"
+                                  className="p-2 text-red-500 hover:bg-red-50 border border-gray-100"
+                                  onClick={() => {
+                                    setSiteToDelete(site);
+                                    setIsDeleteConfirmOpen(true);
+                                  }}
+                                >
+                                  <Trash2 size={14} />
+                                </Button>
+                              )}
+                            </>
                           )}
                         </div>
                       )}
@@ -749,7 +759,7 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
                   .map(site => {
                     const count = getSiteHeadcount(site.name, site.id);
                     const supervisor = getSupervisorDetails(site.supervisorId, site);
-                    const visibleSubUnits = isSuperAdmin ? site.subUnits : site.subUnits?.filter(u => u.status === 'Active'); // Filter sub-units in table
+                    const visibleSubUnits = site.subUnits?.filter(u => u.status !== 'Inactive' && !(u as any).isDeleted); // Filter inactive/deleted sub-units in hierarchy view (UDF-AUD-478)
                     return (
                       <tr key={site.id} className={`hover:bg-slate-50/50 transition-colors ${site.status === 'Inactive' ? 'bg-gray-50/50 opacity-75' : ''}`}>
                         <td className="px-6 py-4">
@@ -772,10 +782,10 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
                         </td>
                         <td className="px-6 py-4">
                           <div className="flex flex-wrap gap-1.5">
-                            {(!site.subUnits || site.subUnits.length === 0) ? (
-                              <span className="text-xs text-gray-300 italic">No sub-units defined</span>
+                            {(!visibleSubUnits || visibleSubUnits.length === 0) ? (
+                              <span className="text-xs text-gray-300 italic">No active sub-units</span>
                             ) : (
-                              site.subUnits.map(unit => (
+                              visibleSubUnits.map(unit => (
                                 <span
                                   key={unit.id}
                                   className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-bold border ${uStatusClass(unit.status)}`}
@@ -799,14 +809,18 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
                           </div>
                         </td>
                         <td className="px-6 py-4 text-right">
-                          <div className="flex items-center justify-end space-x-1">
-                            <button onClick={() => { setEditingSite({ ...site }); setIsEditModalOpen(true); }} className="p-1.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors" title="Edit Site">
-                              <Edit3 size={16} />
-                            </button>
-                            <button onClick={() => toggleSiteStatus(site.id)} className={`p-1.5 rounded-lg transition-colors ${site.status === 'Active' ? 'text-slate-400 hover:text-red-500 hover:bg-red-50' : 'text-green-600 hover:bg-green-50'}`} title="Toggle Status">
-                              <Power size={16} />
-                            </button>
-                          </div>
+                          {(hasManagePerm || hasEditInfoPerm) && (
+                            <div className="flex items-center justify-end space-x-1">
+                              <button onClick={() => { setEditingSite({ ...site }); setIsEditModalOpen(true); }} className="p-1.5 text-slate-400 hover:text-blue-600 hover:bg-blue-50 rounded-lg transition-colors" title="Edit Site">
+                                <Edit3 size={16} />
+                              </button>
+                              {hasManagePerm && (
+                                <button onClick={() => toggleSiteStatus(site.id)} className={`p-1.5 rounded-lg transition-colors ${site.status === 'Active' ? 'text-slate-400 hover:text-red-500 hover:bg-red-50' : 'text-green-600 hover:bg-green-50'}`} title="Toggle Status">
+                                  <Power size={16} />
+                                </button>
+                              )}
+                            </div>
+                          )}
                         </td>
                       </tr>
                     );
@@ -1307,7 +1321,7 @@ const AdminSiteManagementPage: React.FC<AdminSiteManagementPageProps> = ({ sites
                       </div>
                     </div>
                     <div className="text-right">
-                      <p className="text-xs text-gray-500">{emp.data['eb3617dc-9f1d-475d-a2db-005b6bc2500c'] || 'No Phone'}</p>
+                      <p className="text-xs text-gray-500">{emp.data?.['eb3617dc-9f1d-475d-a2db-005b6bc2500c'] || (emp as any).phoneNumber || 'No Phone'}</p>
                     </div>
                   </div>
                 ))

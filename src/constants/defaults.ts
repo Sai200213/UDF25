@@ -179,8 +179,8 @@ export const defaultFormSections: FormSection[] = [
         "name": "Family Details",
         "order": 4,
         "fields": [
-            { "id": "3f09e364-7875-40a2-9490-41251be20366", "label": "Father's Name", "type": FieldType.TEXT, "order": 0, "isMandatory": true },
-            { "id": "c432a45e-c1f0-4e64-8002-1f1dba3bf660", "label": "Mother's Name", "type": FieldType.TEXT, "order": 1, "isMandatory": true },
+            { "id": "3f09e364-7875-40a2-9490-41251be20366", "label": "Father Name", "type": FieldType.TEXT, "order": 0, "isMandatory": true },
+            { "id": "c432a45e-c1f0-4e64-8002-1f1dba3bf660", "label": "Mother Name", "type": FieldType.TEXT, "order": 1, "isMandatory": true },
             { "id": "30d78dae-fb7c-4264-a159-c04993d8885c", "label": "Father's Mobile Number", "type": FieldType.TEXT, "order": 2, "isMandatory": true },
             { "id": "30fab2de-452d-46bf-8079-2f53d322388d", "label": "Mother's Mobile Number", "type": FieldType.TEXT, "order": 3, "isMandatory": true }
         ]
@@ -193,7 +193,7 @@ export const defaultFormSections: FormSection[] = [
             { "id": "18855ee9-0d66-41d6-988b-128b776a8c5b", "label": "Aadhar Card No", "type": FieldType.TEXT, "order": 0, "isMandatory": true },
             { "id": "da8edb18-4bed-41ca-8233-2280b97dac8d", "label": "PAN Card No", "type": FieldType.TEXT, "order": 1, "isMandatory": true },
             { "id": "f6665f3e-98f4-4d92-8b53-adcaa1993bbe", "label": "UAN No or EPFO", "type": FieldType.TEXT, "order": 2, "isMandatory": false },
-            { "id": "41e3505e-15fb-4067-9c6a-2c690e736fab", "label": "ESIC No", "type": FieldType.TEXT, "order": 3, "isMandatory": true },
+            { "id": "41e3505e-15fb-4067-9c6a-2c690e736fab", "label": "ESI No", "type": FieldType.TEXT, "order": 3, "isMandatory": true },
             { "id": "1052957c-a885-494e-af2c-ae1af5c5cc8e", "label": "PVC (Police Verification Certificate)", "type": FieldType.DROPDOWN, "order": 4, "isMandatory": true, "options": ["Yes", "No"] },
             { "id": "791bdd86-20c2-4097-bcc1-c85e8f649961", "label": "PVC Number (If YES)", "type": FieldType.TEXT, "order": 5, "isMandatory": true }
         ]
@@ -219,7 +219,7 @@ export const defaultFormSections: FormSection[] = [
             { "id": "d4116a1b-aa88-438c-8cfb-78b2bf6dc2be", "label": "PAN Card", "type": FieldType.FILE_UPLOAD, "order": 2, "isMandatory": true },
             { "id": "3f394f92-e214-4122-a9cc-056150bc2fe5", "label": "Bank Passbook or Cheque", "type": FieldType.FILE_UPLOAD, "order": 3, "isMandatory": true },
             { "id": "109e619f-f27b-45f3-812e-bac4be76de11", "label": "SSC - 10th, INTER, DEGREE MEMO", "type": FieldType.FILE_UPLOAD, "order": 4, "isMandatory": true },
-            { "id": "7fbd2b8f-62b5-402d-a1dd-262531fa80af", "label": "Passport Size Photo", "type": FieldType.FILE_UPLOAD, "order": 5, "isMandatory": true },
+            { "id": "7fbd2b8f-62b5-402d-a1dd-262531fa80af", "label": "Passport Photo", "type": FieldType.FILE_UPLOAD, "order": 5, "isMandatory": true },
             { "id": "03370580-48a7-4748-b74e-80cd5f6cef0a", "label": "PVC", "type": FieldType.FILE_UPLOAD, "order": 6, "isMandatory": true },
             { "id": "46b67cdf-7ae8-4b7a-977d-d838fdcc577d", "label": "Electricity Bill", "type": FieldType.FILE_UPLOAD, "order": 7, "isMandatory": false }
         ]

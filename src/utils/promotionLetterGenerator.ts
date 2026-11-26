@@ -35,13 +35,10 @@ export function generatePromotionLetterHtml(data: PromotionLetterData): string {
 <head>
   <meta charset="utf-8">
   <title>Promotion Letter - ${esc(data.empName)} (${esc(data.empId)})</title>
-  <link rel="preconnect" href="https://fonts.googleapis.com">
-  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=Cinzel:wght@700&display=swap" rel="stylesheet">
   <style>
     @page { size: A4; margin: 20mm; }
     body {
-      font-family: 'Inter', sans-serif;
+      font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Arial, sans-serif;
       color: #1e293b;
       line-height: 1.6;
       margin: 0;
@@ -67,7 +64,7 @@ export function generatePromotionLetterHtml(data: PromotionLetterData): string {
       margin-bottom: 24px;
     }
     .company-name {
-      font-family: 'Cinzel', serif;
+      font-family: Georgia, 'Times New Roman', serif;
       font-size: 20px;
       font-weight: 700;
       color: #0f172a;
@@ -266,13 +263,15 @@ export function generatePromotionLetterHtml(data: PromotionLetterData): string {
 }
 
 export function printPromotionLetter(data: PromotionLetterData): boolean {
-    const printWin = window.open('', '_blank', 'width=850,height=1100');
+    const html = generatePromotionLetterHtml(data);
+    const blob = new Blob([html], { type: 'text/html;charset=utf-8' });
+    const blobUrl = URL.createObjectURL(blob);
+    const printWin = window.open(blobUrl, '_blank', 'noopener,noreferrer,width=850,height=1100');
+    setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
     if (!printWin) {
-        alert("Please allow popups to generate the promotion letter.");
+        console.warn("Popup blocked while attempting to open promotion letter print preview.");
         return false;
     }
-    printWin.document.write(generatePromotionLetterHtml(data));
-    printWin.document.close();
     return true;
 }
 

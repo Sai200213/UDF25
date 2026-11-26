@@ -6,6 +6,7 @@ import { getApplicantEmail, getApplicantName } from '../../utils/formDataHelper'
 import { useData } from '../../src/contexts/DataContext';
 import { useAuth } from '../../src/context/AuthContext';
 import { defaultSites } from '../../src/constants/defaults';
+import { safeRegexTest } from '../../src/utils/safeRegex';
 import { loginWithGoogleForOnboarding } from '../../src/services/authService';
 import { auth, db, ensureAuthenticated } from '../../src/firebase/config';
 import { onAuthStateChanged } from 'firebase/auth';
@@ -125,6 +126,8 @@ const DataCorrectionPage: React.FC<DataCorrectionPageProps> = ({ sections }) => 
   const [formErrors, setFormErrors] = useState<Record<string, string>>({});
   const [submitProgress, setSubmitProgress] = useState<Record<string, { status: 'loading' | 'done' | 'error'; percent?: number }>>({});
   const [submitting, setSubmitting] = useState(false);
+  const [submissionError, setSubmissionError] = useState<string | null>(null);
+  const [authActionError, setAuthActionError] = useState<string | null>(null);
   const [success, setSuccess] = useState(false);
 
   // 1. Helper: Find field configuration from request's definitions, target's original Form Sections, or global Form Sections
@@ -363,6 +366,7 @@ const DataCorrectionPage: React.FC<DataCorrectionPageProps> = ({ sections }) => 
 
   // 5. Trigger Google Login
   const handleGoogleSignIn = async () => {
+    setAuthActionError(null);
     try {
       setLoading(true);
       if (auth.currentUser) {
@@ -372,7 +376,7 @@ const DataCorrectionPage: React.FC<DataCorrectionPageProps> = ({ sections }) => 
       await loadCorrectionDetails(); // Reload to evaluate auth match
     } catch (err: any) {
       console.error("Google sign in error:", err);
-      alert("Sign in failed: " + (err.message || err));
+      setAuthActionError("Sign in failed: " + (err.message || err));
       setLoading(false);
     }
   };
@@ -601,8 +605,7 @@ const DataCorrectionPage: React.FC<DataCorrectionPageProps> = ({ sections }) => 
       }
 
       try {
-        const regex = new RegExp(patternString);
-        if (!regex.test(strValue)) {
+        if (!safeRegexTest(patternString, strValue)) {
           if (patternString.includes('^[6-9][0-9]{9}$')) return "Invalid mobile number (must be 10 digits starting with 6-9).";
           if (patternString.includes('^[2-9][0-9]{11}$')) return "Invalid Aadhaar number (must be 12 digits, cannot start with 0 or 1).";
           if (patternString === '^[A-Za-z\\s]+$') return "Only alphabets (A-Z) and spaces are allowed.";
@@ -743,8 +746,10 @@ const DataCorrectionPage: React.FC<DataCorrectionPageProps> = ({ sections }) => 
       return JSON.stringify(orig) !== JSON.stringify(curr);
     });
 
+    setSubmissionError(null);
+
     if (!hasAnyChange) {
-      alert("No changes detected. Please update the requested information before submitting your corrections.");
+      setSubmissionError("No changes detected. Please update the requested information before submitting your corrections.");
       return;
     }
 
@@ -762,7 +767,7 @@ const DataCorrectionPage: React.FC<DataCorrectionPageProps> = ({ sections }) => 
       setSuccess(true);
     } catch (err: any) {
       console.error("Failed to submit corrections:", err);
-      alert("Submission failed: " + (err.message || err));
+      setSubmissionError("Submission failed: " + (err.message || err));
     } finally {
       setSubmitting(false);
     }
@@ -892,6 +897,13 @@ const DataCorrectionPage: React.FC<DataCorrectionPageProps> = ({ sections }) => 
                   <div className="text-xs text-red-700 pl-7">
                     Please log in using your registered email: <span className="font-semibold font-mono">{maskEmail(linkedEmailHint)}</span>.
                   </div>
+                </div>
+              )}
+
+              {authActionError && (
+                <div className="p-3.5 bg-red-50 border border-red-100 text-xs text-red-700 font-medium rounded-xl flex items-start gap-2 text-left">
+                  <AlertCircle size={16} className="flex-shrink-0 mt-0.5" />
+                  <span>{authActionError}</span>
                 </div>
               )}
 
@@ -1144,6 +1156,13 @@ const DataCorrectionPage: React.FC<DataCorrectionPageProps> = ({ sections }) => 
               </div>
             );
           })}
+
+          {submissionError && (
+            <div className="p-3.5 bg-red-50 border border-red-200 text-xs text-red-700 font-semibold rounded-xl flex items-start gap-2">
+              <AlertCircle size={16} className="flex-shrink-0 mt-0.5 text-red-500" />
+              <span>{submissionError}</span>
+            </div>
+          )}
 
           {/* Submit Actions */}
           <div className="pt-4 border-t border-gray-100 flex flex-col sm:flex-row gap-3">

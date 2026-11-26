@@ -1,6 +1,7 @@
+$repoRoot = Split-Path -Parent $PSScriptRoot
 $timestamp = Get-Date -Format "yyyyMMdd_HHmmss"
-$backupRoot = "z:\HR PORTAL\backups"
-$backupDir = "$backupRoot\backup_$timestamp"
+$backupRoot = Join-Path (Split-Path -Parent $repoRoot) "backups"
+$backupDir = Join-Path $backupRoot "backup_$timestamp"
 
 Write-Host "Creating backup at $backupDir..."
 New-Item -ItemType Directory -Force -Path $backupDir | Out-Null
@@ -19,7 +20,7 @@ $itemsToBackup = @(
 )
 
 foreach ($item in $itemsToBackup) {
-    $sourcePath = "z:\HR PORTAL\$item"
+    $sourcePath = Join-Path $repoRoot $item
     if (Test-Path $sourcePath) {
         Write-Host "Backing up $item..."
         Copy-Item -Path $sourcePath -Destination $backupDir -Recurse -Force
@@ -32,7 +33,7 @@ foreach ($item in $itemsToBackup) {
 $restoreScriptPath = "$backupDir\restore_this_backup.ps1"
 $restoreScriptContent = @"
 `$backupDir = "`$PSScriptRoot"
-`$targetDir = "z:\HR PORTAL"
+`$targetDir = "$repoRoot"
 
 Write-Host "Restoring from `$backupDir to `$targetDir..."
 

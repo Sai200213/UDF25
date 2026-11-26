@@ -12,25 +12,33 @@ if (!admin.apps.length) {
 const db = admin.firestore();
 
 async function check() {
-  const email = 'arjosarka56r@gmail.com';
-  const uid = 'FgWijMwhsWfMDGpYn5Alpv6tbw02';
-  console.log(`Checking email: ${email} and UID: ${uid}`);
+  const email = (process.argv[2] || '').trim().toLowerCase();
+  const uid = (process.argv[3] || '').trim();
+  if (!email) {
+    console.error('Usage: node scripts/check_user_exact.js <email> [uid]');
+    process.exit(1);
+  }
+  console.log(`Checking email: ${email}${uid ? ` and UID: ${uid}` : ''}`);
 
   const emps = await db.collection('employees').where('linkedGoogleEmail', '==', email).get();
   console.log(`employees (linkedGoogleEmail): ${emps.size}`);
   emps.forEach(d => console.log('  emp:', d.id, d.data().name || d.data().applicantName, d.data().status));
 
-  const emps2 = await db.collection('employees').where('uid', '==', uid).get();
-  console.log(`employees (uid): ${emps2.size}`);
-  emps2.forEach(d => console.log('  emp:', d.id, d.data().name || d.data().applicantName, d.data().status));
+  if (uid) {
+    const emps2 = await db.collection('employees').where('uid', '==', uid).get();
+    console.log(`employees (uid): ${emps2.size}`);
+    emps2.forEach(d => console.log('  emp:', d.id, d.data().name || d.data().applicantName, d.data().status));
+  }
 
   const subs = await db.collection('onboarding_submissions').where('linkedGoogleEmail', '==', email).get();
   console.log(`onboarding_submissions (linkedGoogleEmail): ${subs.size}`);
   subs.forEach(d => console.log('  sub:', d.id, d.data().applicantName, d.data().status));
 
-  const subs2 = await db.collection('onboarding_submissions').where('linkedUid', '==', uid).get();
-  console.log(`onboarding_submissions (linkedUid): ${subs2.size}`);
-  subs2.forEach(d => console.log('  sub:', d.id, d.data().applicantName, d.data().status));
+  if (uid) {
+    const subs2 = await db.collection('onboarding_submissions').where('linkedUid', '==', uid).get();
+    console.log(`onboarding_submissions (linkedUid): ${subs2.size}`);
+    subs2.forEach(d => console.log('  sub:', d.id, d.data().applicantName, d.data().status));
+  }
 
   const users = await db.collection('users').where('email', '==', email).get();
   console.log(`users: ${users.size}`);

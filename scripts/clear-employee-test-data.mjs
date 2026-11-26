@@ -1,5 +1,8 @@
 import { execSync } from 'child_process';
+import fs from 'fs';
+import path from 'path';
 import readline from 'readline';
+import { fileURLToPath } from 'url';
 
 /**
  * SEC-21: Ultra-Hardened Database Maintenance Script
@@ -33,7 +36,9 @@ const collectionsToPurge = [
   'notifications'
 ];
 
-// 1. Detect Active Firebase Project
+// 1. Detect Active Firebase Project & resolve aliases fail-closed (UDF-AUD-188)
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
 let activeProject = '';
 try {
   activeProject = execSync('npx firebase use', { encoding: 'utf8' }).trim();
@@ -42,7 +47,28 @@ try {
   process.exit(1);
 }
 
-const isProduction = activeProject.includes('hr-portal-unique-delta') || activeProject.includes('production');
+let resolvedProjectId = activeProject;
+try {
+  const rcPath = path.resolve(__dirname, '../.firebaserc');
+  if (fs.existsSync(rcPath)) {
+    const rc = JSON.parse(fs.readFileSync(rcPath, 'utf8'));
+    const projectsMap = rc?.projects || {};
+    const firstToken = activeProject.split(/\s+/)[0]?.trim();
+    if (firstToken && projectsMap[firstToken]) {
+      resolvedProjectId = projectsMap[firstToken];
+    } else if (projectsMap[activeProject]) {
+      resolvedProjectId = projectsMap[activeProject];
+    }
+  }
+} catch {}
+
+// Fail closed: any default/production/unrecognized project or prod project ID triggers strict gate
+const isProduction =
+  resolvedProjectId === 'hr-portal-unique-delta' ||
+  activeProject.includes('hr-portal-unique-delta') ||
+  activeProject.includes('production') ||
+  activeProject.includes('default') ||
+  !resolvedProjectId;
 
 // 2. SuperAdmin Authorization Gate
 const authorizedSuperAdminEmail = process.env.AUTHORIZED_SUPERADMIN_EMAIL;

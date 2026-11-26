@@ -96,7 +96,13 @@ const EmployeeTimelinePage: React.FC<EmployeeTimelinePageProps> = ({ employeeId,
         || (employee as any)?.profileData?.designation 
         || (employee as any)?.data?.designation 
         || (employee as any)?.profileData?.['designation'] 
-        || (employee as any)?.data?.['designation'] 
+        || (employee as any)?.data?.['designation']
+        || (employee as any)?.profileData?.['db307195-cf54-4a6e-9056-f3974b050c4d']
+        || (employee as any)?.data?.['db307195-cf54-4a6e-9056-f3974b050c4d']
+        || (employee as any)?.profileData?.['Post of Apply']
+        || (employee as any)?.data?.['Post of Apply']
+        || (employee as any)?.profileData?.['Designation']
+        || (employee as any)?.data?.['Designation']
         || '';
     const displaySite = employee?.siteName 
         || (employee as any)?.currentSiteName 

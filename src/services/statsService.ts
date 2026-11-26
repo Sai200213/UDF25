@@ -29,11 +29,20 @@ export const getPublicStats = async (): Promise<PublicStats> => {
 export const updatePublicStats = async (): Promise<void> => {
     // Only administrators or scheduled triggers with SETTINGS_MANAGE permission can update settings/public_stats
     try {
-        // Calculate Total Active Non-Relieved Employees (UDF-AUD-162)
+        // Calculate Total Active Non-Relieved Non-Deleted Employees without dropping legacy docs missing isRelieved (UDF-AUD-162, UDF-AUD-441)
         const empColl = collection(db, EMPLOYEES_COLLECTION);
-        const q = query(empColl, where("isActive", "==", true), where("isRelieved", "==", false));
-        const snapshot = await getCountFromServer(q);
-        const count = snapshot.data().count;
+        const qActive = query(empColl, where("isActive", "==", true));
+        const qRelievedStillActive = query(empColl, where("isActive", "==", true), where("isRelieved", "==", true));
+        const qDeletedStillActive = query(empColl, where("isActive", "==", true), where("isDeleted", "==", true));
+
+        const [activeSnap, relievedSnap, deletedSnap] = await Promise.all([
+            getCountFromServer(qActive),
+            getCountFromServer(qRelievedStillActive).catch(() => null),
+            getCountFromServer(qDeletedStillActive).catch(() => null)
+        ]);
+        const rawActive = activeSnap.data().count;
+        const excludedCount = (relievedSnap?.data().count || 0) + (deletedSnap?.data().count || 0);
+        const count = Math.max(0, rawActive - excludedCount);
 
         const stats: PublicStats = {
             totalEmployees: count,

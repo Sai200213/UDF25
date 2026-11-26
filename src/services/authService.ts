@@ -77,10 +77,15 @@ export const getEmployeeProfile = async (firebaseUser: FirebaseUser): Promise<Us
             }
         }
 
-        // 3. Fallback: Query by linkedGoogleEmail (for Google Sign-in users)
+        // 3. Fallback: Query active record by linkedGoogleEmail (for Google Sign-in users - UDF-AUD-166)
         if (!empData && firebaseUser.email) {
             try {
-                const emailQuery = query(collection(db, 'employees'), where("linkedGoogleEmail", "==", firebaseUser.email.toLowerCase().trim()), limit(1));
+                const emailQuery = query(
+                    collection(db, 'employees'),
+                    where("linkedGoogleEmail", "==", firebaseUser.email.toLowerCase().trim()),
+                    where("isActive", "==", true),
+                    limit(1)
+                );
                 const emailSnap = await getDocs(emailQuery);
                 if (!emailSnap.empty) {
                     const candidateData = emailSnap.docs[0].data();
@@ -93,14 +98,6 @@ export const getEmployeeProfile = async (firebaseUser: FirebaseUser): Promise<Us
                     if (!isCandidateBlocked) {
                         empData = candidateData;
                         empDocId = emailSnap.docs[0].id;
-                        // Update the uid field to the current Firebase UID for future lookups
-                        try {
-                            const { updateDoc: fbUpdateDoc } = await import('firebase/firestore');
-                            await fbUpdateDoc(emailSnap.docs[0].ref, { uid: firebaseUser.uid });
-                            log.log(`[authService] Updated uid field for employee ${empDocId} to match current login`);
-                        } catch (e) {
-                            log.warn('[authService] Could not update uid field:', e);
-                        }
                     }
                 }
             } catch (err) {
@@ -117,13 +114,19 @@ export const getEmployeeProfile = async (firebaseUser: FirebaseUser): Promise<Us
             if (!subSnap.exists()) {
                 try {
                     const { query: fbQuery, collection: fbCollection, where: fbWhere, getDocs: fbGetDocs, limit: fbLimit } = await import('firebase/firestore');
-                    const qSub = fbQuery(fbCollection(db, 'onboarding_submissions'), fbWhere("linkedUid", "==", firebaseUser.uid), fbLimit(1));
-                    const snapSub = await fbGetDocs(qSub);
-                    if (!snapSub.empty) {
-                        subSnap = snapSub.docs[0];
+                    const qSubUid = fbQuery(fbCollection(db, 'onboarding_submissions'), fbWhere("uid", "==", firebaseUser.uid), fbLimit(1));
+                    const snapSubUid = await fbGetDocs(qSubUid);
+                    if (!snapSubUid.empty) {
+                        subSnap = snapSubUid.docs[0];
+                    } else {
+                        const qSub = fbQuery(fbCollection(db, 'onboarding_submissions'), fbWhere("linkedUid", "==", firebaseUser.uid), fbLimit(1));
+                        const snapSub = await fbGetDocs(qSub);
+                        if (!snapSub.empty) {
+                            subSnap = snapSub.docs[0];
+                        }
                     }
                 } catch (err) {
-                    log.debug('[authService] Onboarding linkedUid lookup skipped:', err);
+                    log.debug('[authService] Onboarding uid/linkedUid lookup skipped:', err);
                 }
             }
             
@@ -211,7 +214,9 @@ export const getStaffProfile = async (firebaseUser: FirebaseUser): Promise<User 
                     email: data.email || firebaseUser.email || '',
                     roleId: data.roleId,
                     sitesManaged: data.sitesManaged || [],
-                    permissionOverrides: data.permissionOverrides || {}
+                    permissionOverrides: data.permissionOverrides || {},
+                    profilePhotoURL: data.profilePhotoURL || undefined,
+                    mustChangePassword: data.mustChangePassword === true
                 };
             }
 
@@ -249,7 +254,9 @@ export const getStaffProfile = async (firebaseUser: FirebaseUser): Promise<User 
                         email: data.email || firebaseUser.email || '',
                         roleId: data.roleId,
                         sitesManaged: data.sitesManaged || [],
-                        permissionOverrides: data.permissionOverrides || {}
+                        permissionOverrides: data.permissionOverrides || {},
+                        profilePhotoURL: data.profilePhotoURL || undefined,
+                        mustChangePassword: data.mustChangePassword === true
                     };
                 }
             }
@@ -281,8 +288,11 @@ export const getAdminProfile = async (firebaseUser: FirebaseUser): Promise<User 
                 type: UserType.ADMIN,
                 id: firebaseUser.uid,
                 name: data.name || data.displayName || 'Admin',
+                email: data.email || firebaseUser.email || '',
                 roleId: data.roleId,
-                permissionOverrides: data.permissionOverrides || {}
+                permissionOverrides: data.permissionOverrides || {},
+                profilePhotoURL: data.profilePhotoURL || undefined,
+                mustChangePassword: data.mustChangePassword === true
             };
         }
 
@@ -300,8 +310,11 @@ export const getAdminProfile = async (firebaseUser: FirebaseUser): Promise<User 
                     type: UserType.ADMIN,
                     id: firebaseUser.uid,
                     name: data.name || 'Admin',
+                    email: data.email || firebaseUser.email || '',
                     roleId: data.roleId,
-                    permissionOverrides: data.permissionOverrides || {}
+                    permissionOverrides: data.permissionOverrides || {},
+                    profilePhotoURL: data.profilePhotoURL || undefined,
+                    mustChangePassword: data.mustChangePassword === true
                 };
             }
         }
@@ -410,7 +423,16 @@ export const loginAnonymously = async () => {
 };
 
 export const logoutUser = async () => {
-    localStorage.removeItem('portalType');
+    try {
+        const keysToRemove = ['portalType', 'activeTimelineEmployeeId', 'adminInvitesActiveTab', 'onboarding_savedDraftId'];
+        for (let i = 0; i < localStorage.length; i++) {
+            const k = localStorage.key(i);
+            if (k && k.startsWith('masterListColumnPrefs_')) {
+                keysToRemove.push(k);
+            }
+        }
+        keysToRemove.forEach(k => localStorage.removeItem(k));
+    } catch {}
     try {
         sessionStorage.clear();
     } catch {}
@@ -426,16 +448,29 @@ export const getCurrentUser = (timeoutMs: number = 5000): Promise<User | null> =
     return new Promise((resolve) => {
         let resolved = false;
         let unsubscribe: (() => void) | undefined;
+        const cleanupUnsub = () => {
+            if (unsubscribe) {
+                try { unsubscribe(); } catch {}
+                unsubscribe = undefined;
+            } else {
+                queueMicrotask(() => {
+                    if (unsubscribe) {
+                        try { unsubscribe(); } catch {}
+                        unsubscribe = undefined;
+                    }
+                });
+            }
+        };
         const timeout = setTimeout(() => {
             if (!resolved) {
                 resolved = true;
-                if (unsubscribe) unsubscribe();
+                cleanupUnsub();
                 resolve(null);
             }
         }, timeoutMs);
 
         unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
-            if (resolved) { if (unsubscribe) unsubscribe(); return; }
+            if (resolved) { cleanupUnsub(); return; }
             if (firebaseUser) {
                 try {
                     // ABSOLUTE ISOLATION: Use portalType hint to scope profile extraction
@@ -446,30 +481,30 @@ export const getCurrentUser = (timeoutMs: number = 5000): Promise<User | null> =
                         // returning null ensures AuthContext.user stays null
                         resolve(null);
                         resolved = true;
-                        unsubscribe();
+                        cleanupUnsub();
                         clearTimeout(timeout);
                         return;
                     }
 
                     if (portalType === 'employee') {
                         const employee = await getEmployeeProfile(firebaseUser);
-                        if (employee) { resolve(employee); resolved = true; unsubscribe(); clearTimeout(timeout); return; }
+                        if (employee) { resolve(employee); resolved = true; cleanupUnsub(); clearTimeout(timeout); return; }
                     } else if (portalType === 'management') {
                         const admin = await getAdminProfile(firebaseUser);
-                        if (admin) { resolve(admin); resolved = true; unsubscribe(); clearTimeout(timeout); return; }
+                        if (admin) { resolve(admin); resolved = true; cleanupUnsub(); clearTimeout(timeout); return; }
 
                         const staff = await getStaffProfile(firebaseUser);
-                        if (staff) { resolve(staff); resolved = true; unsubscribe(); clearTimeout(timeout); return; }
+                        if (staff) { resolve(staff); resolved = true; cleanupUnsub(); clearTimeout(timeout); return; }
                     } else {
                         // FALLBACK: If no hint, check all but favor Admin/Staff for web portal
                         const admin = await getAdminProfile(firebaseUser);
-                        if (admin) { resolve(admin); resolved = true; unsubscribe(); clearTimeout(timeout); return; }
+                        if (admin) { resolve(admin); resolved = true; cleanupUnsub(); clearTimeout(timeout); return; }
 
                         const staff = await getStaffProfile(firebaseUser);
-                        if (staff) { resolve(staff); resolved = true; unsubscribe(); clearTimeout(timeout); return; }
+                        if (staff) { resolve(staff); resolved = true; cleanupUnsub(); clearTimeout(timeout); return; }
 
                         const employee = await getEmployeeProfile(firebaseUser);
-                        if (employee) { resolve(employee); resolved = true; unsubscribe(); clearTimeout(timeout); return; }
+                        if (employee) { resolve(employee); resolved = true; cleanupUnsub(); clearTimeout(timeout); return; }
                     }
                 } catch (e) {
                     log.error("Auth state check error", e);
@@ -477,7 +512,7 @@ export const getCurrentUser = (timeoutMs: number = 5000): Promise<User | null> =
             }
             resolved = true;
             clearTimeout(timeout);
-            unsubscribe();
+            cleanupUnsub();
             resolve(null);
         });
     });

@@ -219,7 +219,7 @@ export const DataProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
     const [dashboardAnalytics, setDashboardAnalytics] = useState<DashboardAnalytics | null>(null);
 
     const leaveBalances = useMemo<LeaveBalance[]>(() => {
-        if (!employees || employees.length === 0) return leaveBalancesRaw;
+        if (!employees || employees.length === 0) return [];
         return employees.map(emp => {
             const validIds = [emp.id, emp.employeeId, (emp as any).portalId, (emp as any).submissionId, (emp as any).uid].filter(Boolean);
             const empLeaves = leaveRequests.filter(r => validIds.includes(r.employeeId) && r.status === 'Approved');
@@ -236,19 +236,23 @@ export const DataProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
                         'Privilege Leave': 'privilege'
                     };
                     const shortKey = keyMap[lt.label] || lt.typeId.toLowerCase();
-                    const hasStored = emp.leaveBalance?.[shortKey] !== undefined;
+                    const hasStored = emp.leaveBalance?.[shortKey] !== undefined && emp.leaveBalance?.[shortKey] !== null;
                     hasExplicitBalance[lt.label] = hasStored;
                     if (lt.typeId) hasExplicitBalance[lt.typeId] = hasStored;
-                    const quota = hasStored ? emp.leaveBalance[shortKey] : lt.defaultQuota;
+                    const rawStored = hasStored ? Number(emp.leaveBalance[shortKey]) : lt.defaultQuota;
+                    // Handle negative Firestore balances caused by uninitialized FieldValue.increment(-days)
+                    const quota = rawStored < 0 ? Math.max(0, lt.defaultQuota + rawStored) : Math.max(0, rawStored);
+                    hasExplicitBalance[lt.label] = hasStored && rawStored >= 0;
+                    if (lt.typeId) hasExplicitBalance[lt.typeId] = hasStored && rawStored >= 0;
 
                     policyBalances[lt.label] = {
-                        total: quota,
-                        used: 0
+                        total: rawStored < 0 ? lt.defaultQuota : quota,
+                        used: rawStored < 0 ? Math.min(lt.defaultQuota, -rawStored) : 0
                     };
                     if (lt.typeId && lt.typeId !== lt.label) {
                         policyBalances[lt.typeId] = {
-                            total: quota,
-                            used: 0
+                            total: rawStored < 0 ? lt.defaultQuota : quota,
+                            used: rawStored < 0 ? Math.min(lt.defaultQuota, -rawStored) : 0
                         };
                     }
                 });
@@ -313,16 +317,19 @@ export const DataProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         return (user as any)?.roleId === 'role-super-admin' || user?.id === 'super-admin';
     }, [user]);
 
-    const allowedSiteIds = useMemo(() => {
-        if (!user) return [];
-        if (isSuperAdmin) return undefined;
+    const hasPermission = useCallback((p: Permission) => {
+        if (!user) return false;
+        if (isSuperAdmin) return true;
+        if (userRoleObj?.isDisabled === true) return false;
+        const overrides = (user as any)?.permissionOverrides;
+        if (overrides && overrides[p] !== undefined) {
+            return Boolean(overrides[p]);
+        }
+        return Boolean(userRoleObj?.permissions?.includes(p));
+    }, [user, isSuperAdmin, userRoleObj]);
 
-        // Organization-wide roles (HR Manager, Manager, etc.) with ALL scope can see all sites
-        const hasAllScope = userRoleObj?.permissions?.includes('EMPLOYEES_VIEW_SCOPE_ALL' as any) ||
-                            userRoleObj?.permissions?.includes('SUBMISSIONS_VIEW_SCOPE_ALL' as any) ||
-                            userRoleObj?.permissions?.includes('MANAGE_SITES' as any) ||
-                            userRoleObj?.permissions?.includes('MANAGE_ALL_SITES' as any);
-        if (hasAllScope) return undefined;
+    const staffAssignedSiteIds = useMemo(() => {
+        if (!user || isSuperAdmin || userRoleObj?.isDisabled === true) return [];
 
         const validUserId = user.id && typeof user.id === 'string' && user.id.trim() !== '' ? user.id : null;
         const validUserEmail = user.email && typeof user.email === 'string' && user.email.trim() !== '' ? user.email : null;
@@ -339,44 +346,48 @@ export const DataProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         return Array.from(new Set([...managed, ...supervised]));
     }, [user, staffUsers, sites, isSuperAdmin, userRoleObj]);
 
-    const hasPermission = useCallback((p: Permission) => {
-        if (!user) return false;
-        if (isSuperAdmin) return true;
-        if (userRoleObj?.isDisabled === true) return false;
-        const overrides = (user as any)?.permissionOverrides;
-        if (overrides && overrides[p] !== undefined) {
-            return Boolean(overrides[p]);
-        }
-        return Boolean(userRoleObj?.permissions?.includes(p));
-    }, [user, isSuperAdmin, userRoleObj]);
+    const allowedSiteIds = useMemo(() => {
+        if (!user) return [];
+        if (isSuperAdmin) return undefined;
+        if (userRoleObj?.isDisabled === true) return [];
+
+        // Check permissionOverrides & role disabled state before granting global site scope
+        const hasAllScope = hasPermission(Permission.EMPLOYEES_VIEW_SCOPE_ALL) ||
+                            hasPermission(Permission.SUBMISSIONS_VIEW_SCOPE_ALL) ||
+                            hasPermission(Permission.MANAGE_SITES) ||
+                            hasPermission('MANAGE_ALL_SITES' as Permission);
+        if (hasAllScope) return undefined;
+
+        return staffAssignedSiteIds;
+    }, [user, isSuperAdmin, userRoleObj, hasPermission, staffAssignedSiteIds]);
 
     const scopedLeaveRequests = useMemo(() => {
         if (isSuperAdmin || hasPermission(Permission.LEAVES_VIEW_SCOPE_ALL)) return leaveRequests;
-        if (!allowedSiteIds || allowedSiteIds.length === 0) return [];
-        return leaveRequests.filter(r => allowedSiteIds.includes(r.siteId || ''));
-    }, [leaveRequests, allowedSiteIds, isSuperAdmin, hasPermission]);
+        if (staffAssignedSiteIds.length === 0) return [];
+        return leaveRequests.filter(r => staffAssignedSiteIds.includes(r.siteId || ''));
+    }, [leaveRequests, staffAssignedSiteIds, isSuperAdmin, hasPermission]);
 
     const scopedAccountUpdateRequests = useMemo(() => {
         if (isSuperAdmin || hasPermission(Permission.ACCOUNT_UPDATES_VIEW_SCOPE_ALL)) return accountUpdateRequests;
-        if (!allowedSiteIds || allowedSiteIds.length === 0) return [];
-        return accountUpdateRequests.filter(r => allowedSiteIds.includes(r.siteId || ''));
-    }, [accountUpdateRequests, allowedSiteIds, isSuperAdmin, hasPermission]);
+        if (staffAssignedSiteIds.length === 0) return [];
+        return accountUpdateRequests.filter(r => staffAssignedSiteIds.includes(r.siteId || ''));
+    }, [accountUpdateRequests, staffAssignedSiteIds, isSuperAdmin, hasPermission]);
 
     const scopedResignationRequests = useMemo(() => {
         if (isSuperAdmin || hasPermission(Permission.RESIGNATIONS_VIEW_SCOPE_ALL)) return resignationRequests;
-        if (!allowedSiteIds || allowedSiteIds.length === 0) return [];
-        return resignationRequests.filter(r => allowedSiteIds.includes(r.siteId || ''));
-    }, [resignationRequests, allowedSiteIds, isSuperAdmin, hasPermission]);
+        if (staffAssignedSiteIds.length === 0) return [];
+        return resignationRequests.filter(r => staffAssignedSiteIds.includes(r.siteId || ''));
+    }, [resignationRequests, staffAssignedSiteIds, isSuperAdmin, hasPermission]);
 
     const scopedDisciplinaryActions = useMemo(() => {
         if (isSuperAdmin || hasPermission(Permission.DISCIPLINE_VIEW_SCOPE_ALL)) return disciplinaryActions;
-        if (!allowedSiteIds || allowedSiteIds.length === 0) return [];
-        return disciplinaryActions.filter(r => allowedSiteIds.includes(r.siteId || ''));
-    }, [disciplinaryActions, allowedSiteIds, isSuperAdmin, hasPermission]);
+        if (staffAssignedSiteIds.length === 0) return [];
+        return disciplinaryActions.filter(r => staffAssignedSiteIds.includes(r.siteId || ''));
+    }, [disciplinaryActions, staffAssignedSiteIds, isSuperAdmin, hasPermission]);
 
     const scopedDrafts = useMemo(() => {
         if (isSuperAdmin || hasPermission(Permission.SUBMISSIONS_VIEW_SCOPE_ALL)) return drafts;
-        if (!allowedSiteIds || allowedSiteIds.length === 0) return [];
+        if (staffAssignedSiteIds.length === 0) return [];
         
         const unitField = sections
             .flatMap(s => s.fields || [])
@@ -389,26 +400,26 @@ export const DataProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             const draftLocation = searchData.location || (unitFieldId ? searchData[unitFieldId] : undefined);
             if (!draftLocation) return false;
             
-            const allowedSiteNames = sites.filter(s => allowedSiteIds.includes(s.id)).map(s => s.name.toLowerCase());
+            const allowedSiteNames = sites.filter(s => staffAssignedSiteIds.includes(s.id)).map(s => s.name.toLowerCase());
             const draftLocStr = String(draftLocation).toLowerCase();
-            return allowedSiteIds.includes(draftLocation) || allowedSiteNames.some(name => draftLocStr.includes(name));
+            return staffAssignedSiteIds.includes(draftLocation) || allowedSiteNames.some(name => draftLocStr.includes(name));
         });
-    }, [drafts, allowedSiteIds, isSuperAdmin, hasPermission, sections, sites]);
+    }, [drafts, staffAssignedSiteIds, isSuperAdmin, hasPermission, sections, sites]);
 
     const scopedSubmittedForms = useMemo(() => {
         if (isSuperAdmin || hasPermission(Permission.SUBMISSIONS_VIEW_SCOPE_ALL)) return submittedForms;
-        if (!allowedSiteIds || allowedSiteIds.length === 0) return [];
+        if (staffAssignedSiteIds.length === 0) return [];
         
         const SITE_FIELD_ID = '52ae217b-2602-4337-a1cd-a1f9bd36a4b0';
         return submittedForms.filter(sub => {
             const val = String((sub as any).siteId || (sub as any).siteName || sub.data?.[SITE_FIELD_ID] || sub.data?.siteId || sub.data?.siteName || '');
             if (!val) return false;
-            if (allowedSiteIds.includes(val)) return true;
+            if (staffAssignedSiteIds.includes(val)) return true;
             const site = sites.find(s => s.name.toLowerCase() === val.toLowerCase() || s.id.toLowerCase() === val.toLowerCase());
-            if (site && allowedSiteIds.includes(site.id)) return true;
+            if (site && staffAssignedSiteIds.includes(site.id)) return true;
             return false;
         });
-    }, [submittedForms, allowedSiteIds, isSuperAdmin, hasPermission, sites]);
+    }, [submittedForms, staffAssignedSiteIds, isSuperAdmin, hasPermission, sites]);
 
     const refreshGlobalStats = useCallback(async () => {
         try {
@@ -521,41 +532,31 @@ export const DataProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
             const portalId = (user as any).portalId;
             const queryIds = [portalId, employeeId, user.id].filter(Boolean) as string[];
             const firebaseUid = auth.currentUser?.uid;
-            
-            if (employeeId) {
-                const empQuery = query(collection(db, 'employees'), where('employeeId', '==', employeeId));
-                unsubEmployees = onSnapshot(empQuery, (snap) => {
-                    if (!snap.empty) {
-                        unsubFallbackEmp();
-                        unsubFallbackEmp = () => { };
-                        const docSnap = snap.docs[0];
+            const lookupKey = portalId && portalId !== employeeId ? portalId : (firebaseUid || user.id);
+
+            // Use UID/linkedUid/docId subscription to comply with firestore.rules (UDF-AUD-08)
+            unsubEmployees = subscribeToEmployeeByUid(lookupKey, (emp) => {
+                if (emp) {
+                    log.log('[DataContext] Received personal employee record');
+                    setEmployees([emp]);
+                }
+            });
+            if (portalId && portalId !== lookupKey) {
+                unsubFallbackEmp = onSnapshot(doc(db, 'employees', portalId), (docSnap) => {
+                    if (docSnap.exists()) {
                         setEmployees([{ id: docSnap.id, ...docSnap.data() } as unknown as FirestoreEmployee]);
-                    } else {
-                        unsubFallbackEmp();
-                        unsubFallbackEmp = subscribeToEmployeeByUid(firebaseUid || user.id, (emp) => {
-                            if (emp) setEmployees([emp]);
-                        });
                     }
-                }, (error) => {
-                    log.log('[DataContext] employeeId query error, trying UID fallback');
-                    unsubFallbackEmp();
-                    unsubFallbackEmp = subscribeToEmployeeByUid(firebaseUid || user.id, (emp) => {
-                        if (emp) setEmployees([emp]);
-                    });
-                });
-            } else {
-                unsubEmployees = subscribeToEmployeeByUid(firebaseUid || user.id, (emp) => {
-                    if (emp) {
-                        log.log('[DataContext] Received personal employee record');
-                        setEmployees([emp]);
-                    }
-                });
+                }, () => {});
             }
 
             unsubSubmissions = subscribeToSubmissionsByUid(user.id, (subs) => {
                 if (subs.length > 0) {
                     log.log(`[DataContext] Received personal submission: ${subs[0].id}`);
-                    setSubmittedForms(subs);
+                    setSubmittedForms(subs.map((d: any) => ({
+                        ...d,
+                        data: d.formData || d.data,
+                        submissionDate: typeof d.timestamp === 'object' ? new Date().toISOString() : d.timestamp,
+                    } as any)));
                 }
             });
 
@@ -583,15 +584,16 @@ export const DataProvider: React.FC<{ children: ReactNode }> = ({ children }) =>
         // --- Role Subscriptions (Restricted to authenticated users) ---
         let unsubRoles = () => { };
 
-        if ((user as any).type !== 'Guest' && portalType !== 'onboarding') {
-            log.log('[DataContext] User verified, subscribing to roles data...');
-            // Roles (Subscribed to here, but Roles is NOT a dependency for this effect to prevent loop)
+        if ((user as any).type === 'Admin' && portalType !== 'onboarding') {
+            log.log('[DataContext] Admin/Staff user verified, subscribing to roles data...');
+            // Roles (Subscribed to only for Admin/Staff to prevent employee RBAC exposure - UDF-AUD-253)
             unsubRoles = subscribeToRoles((r) => {
                 log.log(`[DataContext] Received ${r.length} roles`);
                 setRoles(r);
                 setIsRolesLoaded(true);
             });
         } else {
+            setRoles([]);
             setIsRolesLoaded(true);
         }
 

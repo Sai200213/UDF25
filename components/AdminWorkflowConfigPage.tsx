@@ -153,7 +153,7 @@ const AdminWorkflowConfigPage: React.FC<AdminWorkflowConfigPageProps> = ({ workf
 
   const addClientIdDefinition = () => {
     const newId: ClientIdDefinition = {
-      id: Math.random().toString(36).substr(2, 9),
+      id: typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `cid-${Date.now()}`,
       name: 'New ID Type',
       fieldType: 'text',
       isRequiredByDefault: false
@@ -170,7 +170,14 @@ const AdminWorkflowConfigPage: React.FC<AdminWorkflowConfigPageProps> = ({ workf
       const current = prev.clientIdDefinitions || [];
       return {
         ...prev,
-        clientIdDefinitions: current.map(d => d.id === id ? { ...d, ...updates } : d)
+        clientIdDefinitions: current.map(d => {
+          if (d.id !== id) return d;
+          const merged: any = { ...d, ...updates };
+          Object.keys(merged).forEach(k => {
+            if (merged[k] === undefined) delete merged[k];
+          });
+          return merged as ClientIdDefinition;
+        })
       };
     });
   };

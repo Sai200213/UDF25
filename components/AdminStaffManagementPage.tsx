@@ -9,11 +9,11 @@ import {
   CheckCircle, XCircle, Search, Filter, ArrowLeftRight, Building, CheckSquare, 
   Square, X, RefreshCw, ShieldCheck, Users, MapPin, Plus
 } from 'lucide-react';
-import { createStaffUser, deleteStaffUser, setStaffUserStatus, resetStaffUserPassword, refreshStaffClaims } from '../src/services/staffService';
+import { createStaffUser, deleteStaffUser, setStaffUserStatus, resetStaffUserPassword, refreshStaffClaims, updateStaffUserServer } from '../src/services/staffService';
 import { auth } from '../src/firebase/config';
 import { sendPasswordResetEmail } from 'firebase/auth';
 import { db } from '../src/firebase/config';
-import { collection, getDocs, query, where, doc, getDoc, updateDoc, setDoc, deleteDoc, writeBatch } from 'firebase/firestore';
+import { collection, getDocs, query, where, doc, getDoc, updateDoc, setDoc, deleteDoc, writeBatch, runTransaction } from 'firebase/firestore';
 import { SETTINGS_COLLECTION } from '../src/services/adminService';
 import { moveToRecycleBin } from '../src/services/recycleBinService';
 import { showUndoToast } from '../src/utils/undoToast';
@@ -34,7 +34,7 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
   staffUsers, 
   setStaffUsers, 
   roles, 
-  sites = [], 
+  sites = [] as Site[], 
   setSites, 
   loggedInUserId, 
   onNotify, 
@@ -177,58 +177,75 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
     });
   }, [staffUsers, searchTerm, filterRoleId, filterStatus, filterSiteId, sites, roles]);
 
-  // Sync staff site assignments to settings/sites collection in Firestore
+  const isStrongStaffPassword = (pwd: string): boolean => {
+    if (!pwd || pwd.length < 8 || pwd.length > 72) return false;
+    return /[A-Z]/.test(pwd) && /[a-z]/.test(pwd) && /[0-9\W_]/.test(pwd);
+  };
+
+  // Atomically compute & write staff_accounts + settings/sites inside one Firestore transaction (UDF-AUD-292)
+  const computeUpdatedSitesList = (
+    currentSites: Site[],
+    staffId: string,
+    assignedSiteIds: string[]
+  ): { updatedSites: Site[]; modified: boolean } => {
+    let modified = false;
+    const updatedSites = currentSites.map(s => {
+      const isAssigned = assignedSiteIds.includes(s.id);
+      let sSupervisorIds = (Array.isArray(s.supervisorIds) ? [...s.supervisorIds] : (s.supervisorId ? [s.supervisorId] : []))
+        .filter(id => id && (id === staffId || staffUsers.some(u => u.id === id)));
+
+      let currentSupervisorId = s.supervisorId || '';
+      const isSupervisorStale = currentSupervisorId && !staffUsers.some(u => u.id === currentSupervisorId) && currentSupervisorId !== staffId;
+      if (isSupervisorStale) {
+        currentSupervisorId = '';
+        modified = true;
+      }
+
+      if (isAssigned) {
+        if (!sSupervisorIds.includes(staffId)) {
+          sSupervisorIds.push(staffId);
+          modified = true;
+        }
+        if (!currentSupervisorId) {
+          currentSupervisorId = staffId;
+          modified = true;
+        }
+      } else {
+        if (sSupervisorIds.includes(staffId)) {
+          sSupervisorIds = sSupervisorIds.filter(id => id !== staffId);
+          modified = true;
+        }
+        if (currentSupervisorId === staffId) {
+          currentSupervisorId = sSupervisorIds[0] || '';
+          modified = true;
+        }
+      }
+      return {
+        ...s,
+        supervisorId: currentSupervisorId || sSupervisorIds[0] || '',
+        supervisorIds: sSupervisorIds
+      };
+    });
+    return { updatedSites, modified };
+  };
+
+  // Sync staff site assignments to settings/sites collection in Firestore atomically
   const syncStaffSitesToDatabase = async (staffId: string, assignedSiteIds: string[]) => {
     try {
       const sitesDocRef = doc(db, SETTINGS_COLLECTION, 'sites');
-      const sitesSnap = await getDoc(sitesDocRef);
-      if (!sitesSnap.exists()) return;
-      const currentSites: Site[] = sitesSnap.data().sites || [];
-      let modified = false;
-
-      const updatedSites = currentSites.map(s => {
-        const isAssigned = assignedSiteIds.includes(s.id);
-        let sSupervisorIds = (Array.isArray(s.supervisorIds) ? [...s.supervisorIds] : (s.supervisorId ? [s.supervisorId] : []))
-          .filter(id => id && (id === staffId || staffUsers.some(u => u.id === id))); // Prune deleted mock/stale IDs
-        
-        let currentSupervisorId = s.supervisorId;
-        const isSupervisorStale = currentSupervisorId && !staffUsers.some(u => u.id === currentSupervisorId) && currentSupervisorId !== staffId;
-        if (isSupervisorStale) {
-          currentSupervisorId = '';
-          modified = true;
+      let resultingSites: Site[] | null = null;
+      await runTransaction(db, async (tx) => {
+        const sitesSnap = await tx.get(sitesDocRef);
+        if (!sitesSnap.exists()) return;
+        const currentSites: Site[] = sitesSnap.data().sites || [];
+        const { updatedSites, modified } = computeUpdatedSitesList(currentSites, staffId, assignedSiteIds);
+        if (modified) {
+          tx.update(sitesDocRef, { sites: updatedSites });
+          resultingSites = updatedSites;
         }
-
-        if (isAssigned) {
-          if (!sSupervisorIds.includes(staffId)) {
-            sSupervisorIds.push(staffId);
-            modified = true;
-          }
-          if (!currentSupervisorId) {
-            currentSupervisorId = staffId;
-            modified = true;
-          }
-        } else {
-          if (sSupervisorIds.includes(staffId)) {
-            sSupervisorIds = sSupervisorIds.filter(id => id !== staffId);
-            modified = true;
-          }
-          if (currentSupervisorId === staffId) {
-            currentSupervisorId = sSupervisorIds[0] || '';
-            modified = true;
-          }
-        }
-        return {
-          ...s,
-          supervisorId: currentSupervisorId || sSupervisorIds[0] || '',
-          supervisorIds: sSupervisorIds
-        };
       });
-
-      if (modified) {
-        await updateDoc(sitesDocRef, { sites: updatedSites });
-        if (setSites) {
-          setSites(updatedSites);
-        }
+      if (resultingSites && setSites) {
+        setSites(resultingSites);
       }
     } catch (err) {
       console.warn("Could not sync staff sites to settings/sites:", err);
@@ -242,8 +259,8 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
       onNotify("Please fill in all required fields", "error");
       return;
     }
-    if (password.length < 8) {
-      onNotify("Password must be at least 8 characters long", "error");
+    if (!isStrongStaffPassword(password)) {
+      onNotify("Password must be at least 8 characters and include uppercase, lowercase, and a number or symbol", "error");
       return;
     }
 
@@ -258,18 +275,34 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
       });
 
       if (result.success && result.uid) {
-        // Save assigned sites to staff_accounts if selected
-        if (createSelectedSites.length > 0) {
-          await updateDoc(doc(db, 'staff_accounts', result.uid), {
-            sitesManaged: createSelectedSites
-          });
-          await syncStaffSitesToDatabase(result.uid, createSelectedSites);
+        const createdUid: string = result.uid;
+        let resultingSites: Site[] | null = null;
+        await runTransaction(db, async (tx) => {
+          const sitesDocRef = doc(db, SETTINGS_COLLECTION, 'sites');
+          const sitesSnap = await tx.get(sitesDocRef);
+
+          tx.set(doc(db, 'staff_accounts', createdUid), {
+            sitesManaged: createSelectedSites,
+            mustChangePassword: true
+          }, { merge: true });
+
+          if (createSelectedSites.length > 0 && sitesSnap.exists()) {
+            const currentSites: Site[] = sitesSnap.data().sites || [];
+            const { updatedSites, modified } = computeUpdatedSitesList(currentSites, createdUid, createSelectedSites);
+            if (modified) {
+              tx.update(sitesDocRef, { sites: updatedSites });
+              resultingSites = updatedSites;
+            }
+          }
+        });
+        if (resultingSites && setSites) {
+          setSites(resultingSites);
         }
-        await refreshStaffClaims(result.uid);
+        await refreshStaffClaims(createdUid);
 
         // Update local state
         const newStaffUser: StaffUser = {
-          id: result.uid,
+          id: createdUid,
           email,
           name,
           username,
@@ -311,27 +344,38 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
     setIsEditModalOpen(true);
   };
 
-  // Save Edit
+  // Save Edit (server-enforced allowlist + Auth email sync + atomic settings/sites transaction — UDF-AUD-127, 292, 293)
   const saveStaffEdit = async () => {
     if (editingStaff) {
       setIsLoading(true);
       try {
-        const { password, ...updates } = editingStaff;
-        if (updates.allowedPrefillFieldIds === undefined) {
-          updates.allowedPrefillFieldIds = [];
-        }
         const sitesToSave = editingStaff.sitesManaged || [];
+        const allowedPrefill = editingStaff.allowedPrefillFieldIds ?? [];
 
-        await setDoc(doc(db, 'staff_accounts', editingStaff.id), {
-          ...updates,
-          sitesManaged: sitesToSave
-        }, { merge: true });
+        const serverRes = await updateStaffUserServer({
+          uid: editingStaff.id,
+          name: editingStaff.name,
+          email: editingStaff.email,
+          username: editingStaff.username,
+          roleId: editingStaff.roleId,
+          sitesManaged: sitesToSave,
+          allowedPrefillFieldIds: allowedPrefill
+        });
 
-        // Synchronize site supervisors in settings/sites
-        await syncStaffSitesToDatabase(editingStaff.id, sitesToSave);
+        if (serverRes?.updatedSites && setSites) {
+          setSites(serverRes.updatedSites);
+        }
         await refreshStaffClaims(editingStaff.id);
 
-        setStaffUsers(prev => prev.map(s => s.id === editingStaff.id ? { ...editingStaff, sitesManaged: sitesToSave } : s));
+        setStaffUsers(prev => prev.map(s => s.id === editingStaff.id ? {
+          ...s,
+          name: editingStaff.name.trim(),
+          email: editingStaff.email.trim().toLowerCase(),
+          username: editingStaff.username.trim(),
+          roleId: editingStaff.roleId,
+          sitesManaged: sitesToSave,
+          allowedPrefillFieldIds: allowedPrefill
+        } : s));
         onNotify("Staff account and site assignments updated.", 'success');
         if (logAction) logAction('UPDATE', 'STAFF', `Updated details and sites for staff: ${editingStaff.name}`);
         setIsEditModalOpen(false);
@@ -358,19 +402,35 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
       let updatedSitesManaged = Array.isArray(staff.sitesManaged) ? staff.sitesManaged : [];
       let updatedOverrides = staff.permissionOverrides;
 
-      if (siteAction === 'clear-sites') {
-        const staffDocUpdates: Record<string, any> = { sitesManaged: [] };
-        if (clearOverrides) {
-          staffDocUpdates.permissionOverrides = {};
-          updatedOverrides = {};
+      if (siteAction === 'clear-sites' || !newState) {
+        const targetSitesForSync = siteAction === 'clear-sites' ? [] : getStaffAssignedSiteIds(staff);
+        let resultingSites: Site[] | null = null;
+        await runTransaction(db, async (tx) => {
+          const sitesDocRef = doc(db, SETTINGS_COLLECTION, 'sites');
+          const sitesSnap = await tx.get(sitesDocRef);
+
+          if (siteAction === 'clear-sites') {
+            const staffDocUpdates: Record<string, any> = { sitesManaged: [] };
+            if (clearOverrides) {
+              staffDocUpdates.permissionOverrides = {};
+              updatedOverrides = {};
+            }
+            tx.set(doc(db, 'staff_accounts', staff.id), staffDocUpdates, { merge: true });
+            updatedSitesManaged = [];
+          }
+
+          if (sitesSnap.exists()) {
+            const currentSites: Site[] = sitesSnap.data().sites || [];
+            const { updatedSites, modified } = computeUpdatedSitesList(currentSites, staff.id, targetSitesForSync);
+            if (modified) {
+              tx.update(sitesDocRef, { sites: updatedSites });
+              resultingSites = updatedSites;
+            }
+          }
+        });
+        if (resultingSites && setSites) {
+          setSites(resultingSites);
         }
-        await setDoc(doc(db, 'staff_accounts', staff.id), staffDocUpdates, { merge: true });
-        await syncStaffSitesToDatabase(staff.id, []);
-        updatedSitesManaged = [];
-      } else if (!newState) {
-        // Re-enabling with kept sites: ensure settings/sites stays synced with sitesManaged
-        const keptIds = getStaffAssignedSiteIds(staff);
-        await syncStaffSitesToDatabase(staff.id, keptIds);
       }
       await refreshStaffClaims(staff.id);
 
@@ -422,9 +482,14 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
   // Direct Password Reset
   const handleResetPasswordDirect = async () => {
     if (!editingStaff || !newPasswordForReset) return;
+    if (!isStrongStaffPassword(newPasswordForReset)) {
+      onNotify("Password must be at least 8 characters and include uppercase, lowercase, and a number or symbol", "error");
+      return;
+    }
     setIsLoading(true);
     try {
       await resetStaffUserPassword(editingStaff.id, newPasswordForReset);
+      await setDoc(doc(db, 'staff_accounts', editingStaff.id), { mustChangePassword: true }, { merge: true }).catch(() => {});
       onNotify("Password reset successfully", "success");
       if (logAction) logAction('PASSWORD_RESET', 'STAFF', `Directly reset password for staff: ${editingStaff.name}`);
       setNewPasswordForReset('');
@@ -467,47 +532,53 @@ const AdminStaffManagementPage: React.FC<AdminStaffManagementPageProps> = ({
 
       const currentTargetSites = targetStaff.sitesManaged || [];
       const newTargetSites = Array.from(new Set([...currentTargetSites, ...sourceSiteIds]));
-
-      // 1. Update Target Staff in Firestore
-      await updateDoc(doc(db, 'staff_accounts', targetStaff.id), {
-        sitesManaged: newTargetSites
-      });
-
-      // 2. If REPLACE mode, relieve source staff of these sites
       let newSourceSites: string[] = [];
       if (transferMode === 'REPLACE') {
         newSourceSites = (transferSourceStaff.sitesManaged || []).filter(id => !sourceSiteIds.includes(id));
-        await updateDoc(doc(db, 'staff_accounts', transferSourceStaff.id), {
-          sitesManaged: newSourceSites
-        });
       }
 
-      // 3. Update settings/sites
-      const sitesDocRef = doc(db, SETTINGS_COLLECTION, 'sites');
-      const sitesSnap = await getDoc(sitesDocRef);
-      if (sitesSnap.exists()) {
-        const currentSites: Site[] = sitesSnap.data().sites || [];
-        const updatedSites = currentSites.map(s => {
-          if (sourceSiteIds.includes(s.id)) {
-            let sSupervisorIds = Array.isArray(s.supervisorIds) ? [...s.supervisorIds] : (s.supervisorId ? [s.supervisorId] : []);
-            if (!sSupervisorIds.includes(targetStaff.id)) {
-              sSupervisorIds.push(targetStaff.id);
-            }
-            if (transferMode === 'REPLACE') {
-              sSupervisorIds = sSupervisorIds.filter(id => id !== transferSourceStaff.id);
-            }
-            return {
-              ...s,
-              supervisorId: transferMode === 'REPLACE' ? targetStaff.id : (s.supervisorId || targetStaff.id),
-              supervisorIds: sSupervisorIds
-            };
-          }
-          return s;
+      // Atomic Firestore transaction across target staff, source staff, and settings/sites (UDF-AUD-292)
+      let resultingSites: Site[] | null = null;
+      await runTransaction(db, async (tx) => {
+        const sitesDocRef = doc(db, SETTINGS_COLLECTION, 'sites');
+        const sitesSnap = await tx.get(sitesDocRef);
+
+        tx.update(doc(db, 'staff_accounts', targetStaff.id), {
+          sitesManaged: newTargetSites
         });
-        await updateDoc(sitesDocRef, { sites: updatedSites });
-        if (setSites) {
-          setSites(updatedSites);
+
+        if (transferMode === 'REPLACE') {
+          tx.update(doc(db, 'staff_accounts', transferSourceStaff.id), {
+            sitesManaged: newSourceSites
+          });
         }
+
+        if (sitesSnap.exists()) {
+          const currentSites: Site[] = sitesSnap.data().sites || [];
+          const updatedSites = currentSites.map(s => {
+            if (sourceSiteIds.includes(s.id)) {
+              let sSupervisorIds = Array.isArray(s.supervisorIds) ? [...s.supervisorIds] : (s.supervisorId ? [s.supervisorId] : []);
+              if (!sSupervisorIds.includes(targetStaff.id)) {
+                sSupervisorIds.push(targetStaff.id);
+              }
+              if (transferMode === 'REPLACE') {
+                sSupervisorIds = sSupervisorIds.filter(id => id !== transferSourceStaff.id);
+              }
+              return {
+                ...s,
+                supervisorId: transferMode === 'REPLACE' ? targetStaff.id : (s.supervisorId || targetStaff.id),
+                supervisorIds: sSupervisorIds
+              };
+            }
+            return s;
+          });
+          tx.update(sitesDocRef, { sites: updatedSites });
+          resultingSites = updatedSites;
+        }
+      });
+
+      if (resultingSites && setSites) {
+        setSites(resultingSites);
       }
 
       // 4. Update React state for staffUsers

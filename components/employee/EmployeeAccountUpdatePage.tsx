@@ -20,7 +20,7 @@ interface EmployeeAccountUpdatePageProps {
 }
 
 const EmployeeAccountUpdatePage: React.FC<EmployeeAccountUpdatePageProps> = ({
-  employeeId, employeeData, existingRequests, onSubmitRequest, allowedFieldIds = [], roles, workflowConfigs, formSections = []
+  employeeId, employeeData, existingRequests, onSubmitRequest, allowedFieldIds = [] as string[], roles, workflowConfigs, formSections = [] as FormSection[]
 }) => {
   const [selectedFieldId, setSelectedFieldId] = useState<string>('');
   const [requestedValue, setRequestedValue] = useState<any>('');
@@ -216,10 +216,19 @@ const EmployeeAccountUpdatePage: React.FC<EmployeeAccountUpdatePageProps> = ({
   const sortedRequests = [...existingRequests].sort((a, b) => new Date(b.submissionDate).getTime() - new Date(a.submissionDate).getTime());
 
   const displayValue = (value: any, fieldDef?: FormField) => {
-    if (value === null || value === undefined) return <span className="italic text-gray-500">N/A</span>;
-    if (fieldDef?.type === FieldType.FILE_UPLOAD && value instanceof File) return <span className="text-blue-600 flex items-center"><FileText size={14} className="mr-1" />{value.name}</span>;
-    if (fieldDef?.type === FieldType.FILE_UPLOAD && typeof value === 'string') return <span className="text-blue-600 flex items-center"><FileText size={14} className="mr-1" />{value}</span>; // If only filename stored
+    if (value === null || value === undefined || value === '') return <span className="italic text-gray-500">N/A</span>;
+    if (value instanceof File) return <span className="text-blue-600 flex items-center"><FileText size={14} className="mr-1" />{value.name}</span>;
     if (Array.isArray(value)) return value.join(', ') || <span className="italic text-gray-500">None</span>;
+    if (typeof value === 'object') {
+      const storagePath = (value as any).storagePath || (value as any).path || '';
+      const driveUrl = (value as any).driveUrl || (value as any).url || '';
+      const fileName = (value as any).name || (value as any).fileName || (storagePath ? String(storagePath).split('/').pop() : '');
+      if (storagePath || driveUrl || fieldDef?.type === FieldType.FILE_UPLOAD) {
+        return <span className="text-blue-600 flex items-center"><FileText size={14} className="mr-1" />{fileName || 'Uploaded Document'}</span>;
+      }
+      return (value as any).label || (value as any).value || JSON.stringify(value);
+    }
+    if (fieldDef?.type === FieldType.FILE_UPLOAD && typeof value === 'string') return <span className="text-blue-600 flex items-center"><FileText size={14} className="mr-1" />{value.split('/').pop() || value}</span>;
     return String(value);
   };
 

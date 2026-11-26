@@ -1,7 +1,8 @@
 
 import log from '../src/utils/logger';
 
-import React, { useMemo, useState, useCallback } from 'react';
+import React, { useMemo, useState, useCallback, useRef } from 'react';
+import { safeRegexTest } from '../src/utils/safeRegex';
 import { FirestoreEmployee, EmployeeAssignment, Site, SubUnit, Role, FormSection, SubmittedFormData, SubmissionStatus, Permission, FieldType, PortalConfig, StaffUser } from '../types';
 import Button from './common/Button';
 import Input from './common/Input';
@@ -187,6 +188,7 @@ const AdminMasterEmployeeListPage: React.FC<AdminMasterEmployeeListPageProps> = 
 
   const hasPermission = useCallback((permission: Permission) => {
     if (isSuperAdmin) return true;
+    if (userRole?.isDisabled === true) return false;
     if (authUser?.permissionOverrides?.[permission] === true) return true;
     if (authUser?.permissionOverrides?.[permission] === false) return false;
     return userRole?.permissions.includes(permission) || false;
@@ -206,6 +208,7 @@ const AdminMasterEmployeeListPage: React.FC<AdminMasterEmployeeListPageProps> = 
   // Enhanced Table State
   const [columnFilters, setColumnFilters] = useState<Record<string, string>>({});
   const [userVisibleColumns, setUserVisibleColumns] = useState<Set<string>>(new Set());
+  const [hasCustomColumns, setHasCustomColumns] = useState(false);
   const [isColumnSettingsOpen, setIsColumnSettingsOpen] = useState(false);
   const [showGlobalSearch, setShowGlobalSearch] = useState(false);
   const [sortConfig, setSortConfig] = useState<{ key: string; direction: 'asc' | 'desc' } | null>(null);
@@ -258,8 +261,14 @@ const AdminMasterEmployeeListPage: React.FC<AdminMasterEmployeeListPageProps> = 
     if (saved) {
       try {
         const parsed = JSON.parse(saved);
-        setUserVisibleColumns(new Set(parsed));
+        if (Array.isArray(parsed)) {
+          setUserVisibleColumns(new Set(parsed));
+          setHasCustomColumns(true);
+        }
       } catch (e) { }
+    } else {
+      setUserVisibleColumns(new Set());
+      setHasCustomColumns(false);
     }
   }, [authUser?.id]);
 
@@ -284,6 +293,7 @@ const AdminMasterEmployeeListPage: React.FC<AdminMasterEmployeeListPageProps> = 
       localStorage.setItem(userKey, JSON.stringify(Array.from(next)));
       return next;
     });
+    setHasCustomColumns(true);
   }, [authUser?.id]);
 
   const isVisible = useCallback((fieldId: string) => {
@@ -297,14 +307,13 @@ const AdminMasterEmployeeListPage: React.FC<AdminMasterEmployeeListPageProps> = 
       return false;
     }
 
-    // 3. User Preference Check
-    // If user has customized columns, use their preferences
-    if (userVisibleColumns.size > 0) {
+    // 3. User Preference Check (supports explicit empty column selection as all-hidden)
+    if (hasCustomColumns || userVisibleColumns.size > 0) {
       return userVisibleColumns.has(fieldId);
     }
 
     return true;
-  }, [isFieldHiddenByRbac, userVisibleColumns, hasPermission]);
+  }, [isFieldHiddenByRbac, userVisibleColumns, hasCustomColumns, hasPermission]);
 
   const handleSaveJoiningDate = async () => {
     if (!managementTarget || !newJoiningDateValue) return;
@@ -537,18 +546,16 @@ const AdminMasterEmployeeListPage: React.FC<AdminMasterEmployeeListPageProps> = 
     return sortConfig.direction === 'asc' ? <ArrowUp size={12} className="inline ml-1 text-blue-500" /> : <ArrowDown size={12} className="inline ml-1 text-blue-500" />;
   };
 
-  const filteredEmployees = useMemo(() => {
+  const [isExporting, setIsExporting] = useState(false);
+
+  const filterAndSortEmployeeList = useCallback((list: SubmittedFormData[]) => {
     if (!hasViewScopeAll && (!effectiveAllowedSiteIds || effectiveAllowedSiteIds.length === 0)) {
       return [];
     }
 
-    return paginatedData.filter(emp => {
-      // Safeguard: Ensure record exists
+    return list.filter(emp => {
       if (!emp) return false;
-
-      // Ensure data object exists to prevent crashes on property access
       const data = emp.data || {};
-
       const name = (emp.applicantName || data['7debf274-baee-4bac-a137-4b4b46719874'] || '').toLowerCase();
       const id = (emp.employeeId || '').toLowerCase();
 
@@ -561,13 +568,12 @@ const AdminMasterEmployeeListPage: React.FC<AdminMasterEmployeeListPageProps> = 
       const unit = unitField ? (data[unitField.id] || '').toLowerCase() : '';
       const selectedSiteObj = safeSites.find(s => s.id === selectedSite || s.name === selectedSite);
       const matchesSite = selectedSite === 'ALL' ||
-        emp.currentSiteId === selectedSite ||
-        (selectedSiteObj && emp.currentSiteId === selectedSiteObj.id) ||
-        (selectedSiteObj && (emp.siteName || '').toLowerCase() === selectedSiteObj.name.toLowerCase()) ||
+        (emp as any).currentSiteId === selectedSite ||
+        (selectedSiteObj && (emp as any).currentSiteId === selectedSiteObj.id) ||
+        (selectedSiteObj && ((emp as any).siteName || '').toLowerCase() === selectedSiteObj.name.toLowerCase()) ||
         (selectedSiteObj && unit === selectedSiteObj.name.toLowerCase()) ||
         unit === selectedSite.toLowerCase();
 
-      // Column-level filters
       let matchesColumnFilters = true;
       for (const [colId, filterVal] of Object.entries(columnFilters)) {
         const strVal = String(filterVal || '');
@@ -584,7 +590,7 @@ const AdminMasterEmployeeListPage: React.FC<AdminMasterEmployeeListPageProps> = 
         else if (colId === 'auth') {
           valToMatch = ((emp as any).authProvider === 'google' ? 'google' : 'manual');
         }
-        else if (colId === 'siteName') valToMatch = (emp.siteName || '').toLowerCase();
+        else if (colId === 'siteName') valToMatch = ((emp as any).siteName || '').toLowerCase();
         else if (colId === 'recruitedByName') valToMatch = (emp.recruitedByName || '').toLowerCase();
         else valToMatch = String(data[colId] || '').toLowerCase();
 
@@ -596,7 +602,6 @@ const AdminMasterEmployeeListPage: React.FC<AdminMasterEmployeeListPageProps> = 
 
       return matchesSearch && matchesSite && matchesColumnFilters;
     }).sort((a, b) => {
-      // Custom Sorting
       if (sortConfig) {
         let valA: any = '';
         let valB: any = '';
@@ -607,12 +612,11 @@ const AdminMasterEmployeeListPage: React.FC<AdminMasterEmployeeListPageProps> = 
         else if (sortConfig.key === 'employeeId') { valA = a.employeeId || ''; valB = b.employeeId || ''; }
         else if (sortConfig.key === 'status') { valA = !((a as any).isRelieved || (a as any).isBlocked) ? 1 : 0; valB = !((b as any).isRelieved || (b as any).isBlocked) ? 1 : 0; }
         else if (sortConfig.key === 'auth') { valA = (a as any).authProvider || 'manual'; valB = (b as any).authProvider || 'manual'; }
-        else if (sortConfig.key === 'siteName') { valA = a.siteName || ''; valB = b.siteName || ''; }
+        else if (sortConfig.key === 'siteName') { valA = (a as any).siteName || ''; valB = (b as any).siteName || ''; }
         else if (sortConfig.key === 'recruitedByName') { valA = a.recruitedByName || ''; valB = b.recruitedByName || ''; }
         else if (sortConfig.key === 'joiningDate') { valA = (a as any).joiningDate || a.timestamp || ''; valB = (b as any).joiningDate || b.timestamp || ''; }
         else { valA = dataA[sortConfig.key] || ''; valB = dataB[sortConfig.key] || ''; }
 
-        // Handle string comparison nicely
         if (typeof valA === 'string' && typeof valB === 'string') {
           valA = valA.toLowerCase();
           valB = valB.toLowerCase();
@@ -623,12 +627,64 @@ const AdminMasterEmployeeListPage: React.FC<AdminMasterEmployeeListPageProps> = 
         return 0;
       }
 
-      // Default fallback sort by date
       const dateA = (a as any).joiningDate || a.timestamp || '';
       const dateB = (b as any).joiningDate || b.timestamp || '';
       return new Date(dateB).getTime() - new Date(dateA).getTime();
     });
-  }, [paginatedData, searchTerm, selectedSite, allFormFields, columnFilters, sortConfig, hasViewScopeAll, effectiveAllowedSiteIds]);
+  }, [searchTerm, selectedSite, allFormFields, safeSites, columnFilters, sortConfig, hasViewScopeAll, effectiveAllowedSiteIds]);
+
+  const filteredEmployees = useMemo(() => {
+    return filterAndSortEmployeeList(paginatedData);
+  }, [filterAndSortEmployeeList, paginatedData]);
+
+  // Fetch all matching records across paginated batches when exporting CSV/XLSX (UDF-AUD-121)
+  const handleExportAllFiltered = useCallback(async () => {
+    if (!onExport) return;
+    if (!hasViewScopeAll && (!effectiveAllowedSiteIds || effectiveAllowedSiteIds.length === 0)) {
+      onExport([]);
+      return;
+    }
+    if (!hasMore && currentPage === 1) {
+      onExport(filteredEmployees);
+      return;
+    }
+    setIsExporting(true);
+    try {
+      const searchFieldToUse = debouncedSearchTerm && /^[0-9A-Za-z-]+$/.test(debouncedSearchTerm) && /\d/.test(debouncedSearchTerm) ? 'employeeId' : 'applicantName';
+      const selectedSiteObj = safeSites.find(s => s.id === selectedSite || s.name === selectedSite);
+      const siteIdToQuery = selectedSiteObj ? selectedSiteObj.id : selectedSite;
+      const scopeArg = hasViewScopeAll ? 'ALL' : (effectiveAllowedSiteIds || []);
+
+      const allFetched: SubmittedFormData[] = [];
+      let cursor: QueryDocumentSnapshot | undefined = undefined;
+      let more = true;
+      const MAX_PAGES = 20;
+      for (let page = 0; page < MAX_PAGES && more; page++) {
+        const res = await getPaginatedEmployees(
+          viewMode,
+          100,
+          cursor,
+          selectedSite !== 'ALL' ? 'currentSiteId' : undefined,
+          selectedSite !== 'ALL' ? siteIdToQuery : undefined,
+          debouncedSearchTerm,
+          searchFieldToUse,
+          scopeArg
+        );
+        if (res.employees && res.employees.length > 0) {
+          allFetched.push(...res.employees);
+        }
+        cursor = res.lastDoc || undefined;
+        more = Boolean(res.hasMore && cursor);
+      }
+      const combined = allFetched.length > 0 ? filterAndSortEmployeeList(allFetched) : filteredEmployees;
+      onExport(combined);
+    } catch (err) {
+      console.error('[MasterList] Multi-page export failed, falling back to loaded rows:', err);
+      onExport(filteredEmployees);
+    } finally {
+      setIsExporting(false);
+    }
+  }, [onExport, hasViewScopeAll, effectiveAllowedSiteIds, hasMore, currentPage, filteredEmployees, debouncedSearchTerm, safeSites, selectedSite, viewMode, filterAndSortEmployeeList]);
 
   // Derived Stats
   const stats = useMemo(() => {
@@ -844,12 +900,12 @@ const AdminMasterEmployeeListPage: React.FC<AdminMasterEmployeeListPageProps> = 
       )}
 
       {/* Quick Stats Bar */}
-      <div className={`grid grid-cols-2 ${isSuperAdmin && hasPermission(Permission.EMPLOYEES_MANAGE_SECURITY) ? 'md:grid-cols-4' : 'md:grid-cols-2'} gap-4`}>
+      <div className={`grid grid-cols-2 ${hasPermission(Permission.EMPLOYEES_MANAGE_SECURITY) ? 'md:grid-cols-4' : 'md:grid-cols-2'} gap-4`}>
         <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-4 flex items-center">
           <div className="w-10 h-10 rounded-full bg-blue-50 flex items-center justify-center mr-3"><User size={20} className="text-blue-600" /></div>
           <div><p className="text-[10px] font-black text-gray-400 uppercase tracking-widest">Total Monitored</p><p className="text-xl font-black text-gray-800">{companyStats.total}</p></div>
         </div>
-        {isSuperAdmin && hasPermission(Permission.EMPLOYEES_MANAGE_SECURITY) && (
+        {hasPermission(Permission.EMPLOYEES_MANAGE_SECURITY) && (
           <>
             <div className="bg-white rounded-xl shadow-sm border border-gray-200 p-4 flex items-center">
               <div className="w-10 h-10 rounded-full bg-green-50 flex items-center justify-center mr-3"><Globe size={20} className="text-green-600" /></div>
@@ -925,11 +981,12 @@ const AdminMasterEmployeeListPage: React.FC<AdminMasterEmployeeListPageProps> = 
               <Button
                 variant="secondary"
                 size="sm"
-                onClick={() => onExport(filteredEmployees)}
-                className="flex items-center bg-green-50 text-green-700 hover:bg-green-100 border-green-200"
+                disabled={isExporting}
+                onClick={handleExportAllFiltered}
+                className="flex items-center bg-green-50 text-green-700 hover:bg-green-100 border-green-200 disabled:opacity-50"
               >
                 <Upload size={16} className="mr-2 rotate-180" />
-                Export
+                {isExporting ? 'Exporting...' : 'Export'}
               </Button>
             )}
           </div>
@@ -1281,7 +1338,7 @@ const AdminMasterEmployeeListPage: React.FC<AdminMasterEmployeeListPageProps> = 
                     Client IDs
                   </button>
                 )}
-                {isSuperAdmin && hasPermission(Permission.EMPLOYEES_MANAGE_SECURITY) && (
+                {hasPermission(Permission.EMPLOYEES_MANAGE_SECURITY) && (
                   <button
                     onClick={() => setActiveTab('SECURITY' as any)}
                     className={`py-3 px-4 text-xs font-bold uppercase tracking-widest transition-all border-b-2 ${activeTab === ('SECURITY' as any) ? 'border-blue-600 text-blue-600' : 'border-transparent text-slate-400 hover:text-slate-600'}`}
@@ -1491,7 +1548,7 @@ const AdminMasterEmployeeListPage: React.FC<AdminMasterEmployeeListPageProps> = 
                         </Button>
                       )}
 
-                      {isSuperAdmin && (
+                      {hasPermission(Permission.SYSTEM_SYNC_DRIVE_SHEETS) && (
                         <div className="p-3 bg-slate-50 rounded-xl border border-slate-100 flex items-center justify-between">
                           <div>
                             <p className="text-[10px] font-black uppercase text-slate-400 tracking-wider">Drive Backup Status</p>
@@ -1924,12 +1981,8 @@ const AdminMasterEmployeeListPage: React.FC<AdminMasterEmployeeListPageProps> = 
                                     // Validate
                                     let isValid = true;
                                     if (def.pattern) {
-      try {
-        isValid = new RegExp(def.pattern).test(value);
-      } catch {
-        isValid = true;
-      }
-    }
+                                      isValid = safeRegexTest(def.pattern, value);
+                                    }
                                     if (def.minLength && value.length < def.minLength) isValid = false;
                                     if (def.maxLength && value.length > def.maxLength) isValid = false;
 
@@ -2430,6 +2483,7 @@ const AdminMasterEmployeeListPage: React.FC<AdminMasterEmployeeListPageProps> = 
             <div className="p-4 border-b border-gray-100 flex gap-2">
               <Button variant="secondary" size="sm" className="flex-1 text-[10px] font-black uppercase tracking-widest" onClick={() => {
                 setUserVisibleColumns(new Set());
+                setHasCustomColumns(false);
                 const userKey = `masterListColumnPrefs_${authUser?.id || 'default'}`;
                 localStorage.removeItem(userKey);
                 localStorage.removeItem('masterListColumnPrefs');
@@ -2437,9 +2491,9 @@ const AdminMasterEmployeeListPage: React.FC<AdminMasterEmployeeListPageProps> = 
               <Button variant="outline" size="sm" className="flex-1 text-[10px] font-black uppercase tracking-widest text-slate-500" onClick={() => {
                 const minimalSet = new Set(['name', 'employeeId']);
                 setUserVisibleColumns(minimalSet);
+                setHasCustomColumns(true);
                 const userKey = `masterListColumnPrefs_${authUser?.id || 'default'}`;
                 localStorage.setItem(userKey, JSON.stringify(Array.from(minimalSet)));
-                localStorage.setItem('masterListColumnPrefs', JSON.stringify(Array.from(minimalSet)));
               }}>Hide Most</Button>
             </div>
 
@@ -2455,9 +2509,9 @@ const AdminMasterEmployeeListPage: React.FC<AdminMasterEmployeeListPageProps> = 
                   <input
                     type="checkbox"
                     id={`col-${col.id}`}
-                    checked={(userVisibleColumns.size === 0 || userVisibleColumns.has(col.id)) && !isFieldHiddenByRbac(col.id)}
+                    checked={(!hasCustomColumns || userVisibleColumns.has(col.id)) && !isFieldHiddenByRbac(col.id)}
                     onChange={() => {
-                      if (userVisibleColumns.size === 0) {
+                      if (!hasCustomColumns) {
                         const allActiveIds = ['name', 'employeeId', 'auth', 'siteName', 'joiningDate', 'recruitedByName', ...allFormFields.map(f => f.id)];
                         const newSet = new Set(allActiveIds.filter(id => {
                           if (isFieldHiddenByRbac(id)) return false;
@@ -2465,9 +2519,9 @@ const AdminMasterEmployeeListPage: React.FC<AdminMasterEmployeeListPageProps> = 
                         }));
                         newSet.delete(col.id);
                         setUserVisibleColumns(newSet);
+                        setHasCustomColumns(true);
                         const userKey = `masterListColumnPrefs_${authUser?.id || 'default'}`;
                         localStorage.setItem(userKey, JSON.stringify(Array.from(newSet)));
-                        localStorage.setItem('masterListColumnPrefs', JSON.stringify(Array.from(newSet)));
                       } else {
                         toggleColumnVisibility(col.id);
                       }
@@ -2485,9 +2539,9 @@ const AdminMasterEmployeeListPage: React.FC<AdminMasterEmployeeListPageProps> = 
                   <input
                     type="checkbox"
                     id={`col-${field.id}`}
-                    checked={userVisibleColumns.size === 0 || userVisibleColumns.has(field.id)}
+                    checked={!hasCustomColumns || userVisibleColumns.has(field.id)}
                     onChange={() => {
-                      if (userVisibleColumns.size === 0) {
+                      if (!hasCustomColumns) {
                         const allActiveIds = ['name', 'employeeId', 'auth', 'siteName', 'joiningDate', 'recruitedByName', ...allFormFields.map(f => f.id)];
                         const newSet = new Set(allActiveIds.filter(id => {
                           if (isFieldHiddenByRbac(id)) return false;
@@ -2495,9 +2549,9 @@ const AdminMasterEmployeeListPage: React.FC<AdminMasterEmployeeListPageProps> = 
                         }));
                         newSet.delete(field.id);
                         setUserVisibleColumns(newSet);
+                        setHasCustomColumns(true);
                         const userKey = `masterListColumnPrefs_${authUser?.id || 'default'}`;
                         localStorage.setItem(userKey, JSON.stringify(Array.from(newSet)));
-                        localStorage.setItem('masterListColumnPrefs', JSON.stringify(Array.from(newSet)));
                       } else {
                         toggleColumnVisibility(field.id);
                       }
@@ -2521,7 +2575,7 @@ const AdminMasterEmployeeListPage: React.FC<AdminMasterEmployeeListPageProps> = 
       <BulkImportModal
         isOpen={isImportModalOpen}
         onClose={() => setIsImportModalOpen(false)}
-        sites={sites}
+        sites={hasViewScopeAll ? safeSites : safeSites.filter(s => s && effectiveAllowedSiteIds.includes(s.id))}
         formSections={formSections}
         onImportComplete={(result: BulkImportResult) => {
           if (result.successfulImports > 0) {

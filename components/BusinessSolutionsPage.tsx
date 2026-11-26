@@ -23,8 +23,8 @@ import PublicHeader from './common/PublicHeader';
 import PublicFooter from './common/PublicFooter';
 import { getWebsiteConfig, WebsiteServiceData } from '../src/services/websiteService';
 import SEOHead from '../src/components/common/SEOHead';
-import { collection, addDoc, serverTimestamp } from 'firebase/firestore';
-import { db } from '../src/firebase/config';
+import { functions } from '../src/firebase/config';
+import { httpsCallable } from 'firebase/functions';
 
 const BusinessSolutionsPage: React.FC = () => {
     const navigate = useNavigate();
@@ -53,43 +53,26 @@ const BusinessSolutionsPage: React.FC = () => {
         loadData();
     }, []);
 
-    const servicesList = [
-        {
-            title: "Manned Guarding & Perimeter Security",
-            description: "Disciplined, physical patrolling and access control managed by certified security personnel. Standard guard deployment across factory gates, corporate offices, and software campuses.",
-            icon: <Shield className="h-8 w-8 text-blue-600" />
-        },
-        {
-            title: "CCTV Monitoring & Alarm Response",
-            description: "Surveillance systems integrated with our 24x7 centralized monitoring center. Offers a rapid response vehicle mobilization guarantee within 15 to 30 minutes of alarm triggers.",
-            icon: <Eye className="h-8 w-8 text-blue-600" />
-        },
-        {
-            title: "VIP Executive Protection",
-            description: "Specialized close protection personnel trained in combat defense, MMA, and emergency evacuation drills to safeguard high-profile executives and transit operations.",
-            icon: <Users className="h-8 w-8 text-blue-600" />
-        },
-        {
-            title: "Certified K9 Canine Squad",
-            description: "Certified sniffer and perimeter security dogs (German Shepherds, Rottweilers) handled by experienced handlers under strict animal care and welfare compliance.",
-            icon: <PawPrint className="h-8 w-8 text-blue-600" />
-        },
-        {
-            title: "Escort Marshall Services",
-            description: "Tailored transport protection for IT/ITES organizations, including certified cab and bus marshalls safeguarding female staff working late-night shifts.",
-            icon: <Car className="h-8 w-8 text-blue-600" />
-        },
-        {
-            title: "Corporate Event & Crowd Management",
-            description: "Trained bouncers, static guarding, crowd control barriers, and metal detection/baggage screening setups for corporate meetings, concerts, and public exhibitions.",
-            icon: <Calendar className="h-8 w-8 text-blue-600" />
-        },
-        {
-            title: "Drone & Tech-Enabled Patrols",
-            description: "Modern, airborne surveillance solutions providing comprehensive perimeter monitoring for large industrial sites, integrated with GPS checks.",
-            icon: <Cpu className="h-8 w-8 text-blue-600" />
+    const renderServiceIcon = (iconName?: string) => {
+        switch (iconName) {
+            case 'Eye': return <Eye className="h-8 w-8 text-blue-600" />;
+            case 'Users': return <Users className="h-8 w-8 text-blue-600" />;
+            case 'PawPrint': return <PawPrint className="h-8 w-8 text-blue-600" />;
+            case 'Car': return <Car className="h-8 w-8 text-blue-600" />;
+            case 'Calendar': return <Calendar className="h-8 w-8 text-blue-600" />;
+            case 'Cpu': return <Cpu className="h-8 w-8 text-blue-600" />;
+            case 'Award': return <Award className="h-8 w-8 text-blue-600" />;
+            default: return <Shield className="h-8 w-8 text-blue-600" />;
         }
-    ];
+    };
+
+    const servicesList = (config?.services && config.services.length > 0)
+        ? config.services.map(s => ({
+            title: s.title,
+            description: s.description,
+            icon: renderServiceIcon(s.icon)
+        }))
+        : [];
 
     const certificationsList = [
         { name: "ISO 9001:2015", desc: "Quality Management System" },
@@ -113,7 +96,7 @@ const BusinessSolutionsPage: React.FC = () => {
             <SEOHead
                 title="B2B Corporate Security Solutions | Unique Delta Force"
                 description="Enterprise corporate guarding, industrial facility management, armed escorts, and electronic surveillance."
-                canonicalPath="/business"
+                canonicalUrl="https://udfonline.in/business"
             />
             <PublicHeader />
 
@@ -190,20 +173,26 @@ const BusinessSolutionsPage: React.FC = () => {
                         </p>
                     </div>
 
-                    <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
-                        {servicesList.map((service, index) => (
-                            <div
-                                key={index}
-                                className="bg-white rounded-2xl border border-slate-200 p-8 hover:shadow-md transition-shadow flex flex-col"
-                            >
-                                <div className="bg-blue-50 p-4 rounded-2xl w-14 h-14 flex items-center justify-center mb-6">
-                                    {service.icon}
+                    {servicesList.length === 0 ? (
+                        <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-slate-500 text-sm font-medium">
+                            Enterprise service packages are managed centrally and currently being refreshed. Request a custom proposal below for immediate assistance.
+                        </div>
+                    ) : (
+                        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
+                            {servicesList.map((service, index) => (
+                                <div
+                                    key={index}
+                                    className="bg-white rounded-2xl border border-slate-200 p-8 hover:shadow-md transition-shadow flex flex-col"
+                                >
+                                    <div className="bg-blue-50 p-4 rounded-2xl w-14 h-14 flex items-center justify-center mb-6">
+                                        {service.icon}
+                                    </div>
+                                    <h3 className="text-base font-extrabold text-slate-950 mb-3">{service.title}</h3>
+                                    <p className="text-slate-600 text-xs leading-relaxed font-medium">{service.description}</p>
                                 </div>
-                                <h3 className="text-base font-extrabold text-slate-950 mb-3">{service.title}</h3>
-                                <p className="text-slate-600 text-xs leading-relaxed font-medium">{service.description}</p>
-                            </div>
-                        ))}
-                    </div>
+                            ))}
+                        </div>
+                    )}
                 </div>
             </section>
 
@@ -336,14 +325,14 @@ const BusinessSolutionsPage: React.FC = () => {
                                 setSubmitting(true);
                                 setSubmitError('');
                                 try {
-                                    await addDoc(collection(db, 'contact_messages'), {
+                                    const submitFn = httpsCallable(functions, 'submitContactInquiryServer');
+                                    await submitFn({
                                         name: contactNamePhone.trim().slice(0, 100),
                                         email: 'b2b-proposal@udfonline.in',
                                         phone: contactNamePhone.replace(/[^\d+]/g, '').slice(0, 15) || '+910000000000',
                                         subject: `B2B Proposal Request: ${companyName.trim()}`,
                                         message: `Company: ${companyName.trim()}\nContact: ${contactNamePhone.trim()}\nScope:\n${techScope.trim()}`,
-                                        honeypot: '',
-                                        timestamp: serverTimestamp()
+                                        honeypot: ''
                                     });
                                     setSubmitted(true);
                                     setCompanyName('');

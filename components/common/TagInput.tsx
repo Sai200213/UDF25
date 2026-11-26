@@ -10,17 +10,22 @@ interface TagInputProps {
   className?: string;
 }
 
-const TagInput: React.FC<TagInputProps> = ({ label, tags = [], onChange, placeholder, className }) => {
+const TagInput: React.FC<TagInputProps> = ({ label, tags = [] as string[], onChange, placeholder, className }) => {
+  const safeTags: string[] = Array.isArray(tags) ? tags : [];
   const [inputValue, setInputValue] = useState('');
+
+  const commitInput = () => {
+    const val = inputValue.trim().replace(/,$/, '');
+    if (val && !safeTags.includes(val)) {
+      onChange([...safeTags, val]);
+    }
+    setInputValue('');
+  };
 
   const handleKeyDown = (e: KeyboardEvent<HTMLInputElement>) => {
     if (e.key === 'Enter' || e.key === ',') {
       e.preventDefault();
-      const val = inputValue.trim().replace(/,$/, '');
-      if (val && !tags.includes(val)) {
-        onChange([...tags, val]);
-      }
-      setInputValue('');
+      commitInput();
     } else if (e.key === 'Backspace' && !inputValue && tags.length > 0) {
       onChange(tags.slice(0, -1));
     }
@@ -58,6 +63,7 @@ const TagInput: React.FC<TagInputProps> = ({ label, tags = [], onChange, placeho
           value={inputValue}
           onChange={e => setInputValue(e.target.value)}
           onKeyDown={handleKeyDown}
+          onBlur={commitInput}
           placeholder={tags.length === 0 ? placeholder : ''}
           className="flex-1 outline-none text-sm min-w-[120px] bg-transparent py-1 px-1 normal-case"
         />

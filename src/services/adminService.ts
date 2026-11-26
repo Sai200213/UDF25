@@ -1,6 +1,6 @@
 import log from "@/src/utils/logger";
 import { db } from '../firebase/config';
-import { doc, onSnapshot, setDoc, getDoc, updateDoc, collection, query, getDocs, writeBatch, deleteDoc, orderBy } from 'firebase/firestore';
+import { doc, onSnapshot, setDoc, getDoc, updateDoc, collection, query, getDocs, writeBatch, deleteDoc, orderBy, limit } from 'firebase/firestore';
 import { Role, Site, WorkflowConfig, PortalConfig } from '../../types';
 import { logSystemAction } from './auditService';
 import { defaultFormSections } from '../constants/defaults';
@@ -289,6 +289,15 @@ export const seedInitialData = async (
         if (!policySnap.exists()) seedTasks.push(updateLeavePolicy(defaultLeavePolicy).then(() => log.log("Seeded Leave Policy")));
         if (!sectionsSnap.exists()) seedTasks.push(updateFormSections(defaultSections).then(() => log.log("Seeded Form Sections")));
         if (!fieldsSnap.exists()) seedTasks.push(updateEditableFields(defaultEditableFields).then(() => log.log("Seeded Editable Fields")));
+        if (Array.isArray(defaultStaff) && defaultStaff.length > 0) {
+            seedTasks.push(
+                getDocs(query(collection(db, STAFF_COLLECTION_ID), limit(1))).then((staffSnap) => {
+                    if (staffSnap.empty) {
+                        return updateStaffUsers(defaultStaff).then(() => log.log("Seeded Default Staff"));
+                    }
+                })
+            );
+        }
         await Promise.all(seedTasks);
     } catch (error) {
         log.error("Error seeding initial data:", error);

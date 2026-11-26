@@ -22,6 +22,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const [user, setUser] = useState<User | null>(null);
     const [loading, setLoading] = useState(true);
     const sessionLockRef = useRef(false);
+    const hadAuthenticatedUserRef = useRef(false);
+
+    const resolveEffectivePortalType = (): string | null => {
+        if (typeof window === 'undefined') return localStorage.getItem('portalType');
+        const host = window.location.hostname.toLowerCase();
+        if (host.startsWith('admin.')) return 'management';
+        if (host.startsWith('employee.')) return 'employee';
+        const path = window.location.pathname.toLowerCase();
+        if (path.startsWith('/join') || path.startsWith('/correct-details')) return 'onboarding';
+        if (path.startsWith('/admin')) return 'management';
+        if (path.startsWith('/employee')) return 'employee';
+        return localStorage.getItem('portalType');
+    };
 
     const lockSession = useCallback(() => {
         log.log('AuthContext: Session LOCKED — suppressing profile resolution during login flow');
@@ -37,7 +50,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         let isSubscribed = true;
 
         const unsubscribe = onAuthStateChanged(auth, async (firebaseUser) => {
-            const portalType = localStorage.getItem('portalType');
+            const portalType = resolveEffectivePortalType();
 
             if (portalType === 'onboarding') {
                 log.log('AuthContext: Onboarding mode detected, suppressing profile restoration.');
@@ -59,6 +72,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
             if (isSubscribed) setLoading(true);
 
             if (firebaseUser && !firebaseUser.isAnonymous) {
+                hadAuthenticatedUserRef.current = true;
                 try {
                     let resolvedUser: User | null = null;
 
@@ -94,6 +108,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                     if (isSubscribed) setUser(null);
                 }
             } else {
+                // Clear stale session artifacts only when transitioning out of an authenticated session (UDF-AUD-310)
+                if (hadAuthenticatedUserRef.current) {
+                    hadAuthenticatedUserRef.current = false;
+                    try {
+                        sessionStorage.removeItem('activeTimelineEmployeeId');
+                        sessionStorage.clear();
+                    } catch {}
+                }
                 if (isSubscribed) setUser(null);
             }
 
@@ -131,21 +153,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
                         return;
                     }
 
-                    // Update local user state immediately if role, permissionOverrides, sites, or status changed
+                    // Update local user state immediately if role, permissionOverrides, sites, name, email, photo, status, or password reset flag changed (UDF-AUD-302, UDF-AUD-400)
                     setUser(prev => {
                         if (!prev) return null;
                         const roleChanged = data.roleId !== undefined && data.roleId !== prev.roleId;
                         const sitesChanged = data.sitesManaged !== undefined && JSON.stringify(data.sitesManaged) !== JSON.stringify(prev.sitesManaged);
                         const overridesChanged = data.permissionOverrides !== undefined && JSON.stringify(data.permissionOverrides) !== JSON.stringify(prev.permissionOverrides);
-                        const statusChanged = data.isDisabled !== undefined && data.isDisabled !== prev.isDisabled;
+                        const statusChanged = data.isDisabled !== undefined && data.isDisabled !== (prev as any).isDisabled;
+                        const nameChanged = data.name !== undefined && data.name !== prev.name;
+                        const emailChanged = data.email !== undefined && data.email !== prev.email;
+                        const photoChanged = data.profilePhotoURL !== undefined && data.profilePhotoURL !== prev.profilePhotoURL;
+                        const mustChangePasswordChanged = data.mustChangePassword !== undefined && (data.mustChangePassword === true) !== (prev.mustChangePassword === true);
 
-                        if (roleChanged || sitesChanged || overridesChanged || statusChanged) {
+                        if (roleChanged || sitesChanged || overridesChanged || statusChanged || nameChanged || emailChanged || photoChanged || mustChangePasswordChanged) {
                             return {
                                 ...prev,
                                 roleId: data.roleId !== undefined ? data.roleId : prev.roleId,
                                 sitesManaged: data.sitesManaged !== undefined ? data.sitesManaged : prev.sitesManaged,
                                 permissionOverrides: data.permissionOverrides !== undefined ? data.permissionOverrides : prev.permissionOverrides,
-                                isDisabled: data.isDisabled !== undefined ? data.isDisabled : prev.isDisabled
+                                isDisabled: data.isDisabled !== undefined ? data.isDisabled : (prev as any).isDisabled,
+                                name: data.name !== undefined ? data.name : prev.name,
+                                email: data.email !== undefined ? data.email : prev.email,
+                                profilePhotoURL: data.profilePhotoURL !== undefined ? data.profilePhotoURL : prev.profilePhotoURL,
+                                mustChangePassword: data.mustChangePassword !== undefined ? (data.mustChangePassword === true) : prev.mustChangePassword
                             };
                         }
                         return prev;

@@ -1,5 +1,5 @@
 import { db, storage, auth } from '../firebase/config';
-import { collection, doc, getDocs, addDoc, updateDoc, deleteDoc, query, orderBy, where, serverTimestamp } from 'firebase/firestore';
+import { collection, doc, getDocs, addDoc, updateDoc, deleteDoc, query, orderBy, where, serverTimestamp, limit } from 'firebase/firestore';
 import { deleteStorageFile } from './storageService';
 import { logSystemAction } from './auditService';
 
@@ -21,14 +21,14 @@ export const getBlogPosts = async (): Promise<BlogPost[]> => {
     try {
         const blogCol = collection(db, 'blog_posts');
         const isAuth = !!auth?.currentUser && !auth.currentUser.isAnonymous;
-        
+
         let q;
         if (isAuth) {
             // Authenticated users (staff/employees) can see all posts (including internal protocols)
-            q = query(blogCol, orderBy('timestamp', 'desc'));
+            q = query(blogCol, orderBy('timestamp', 'desc'), limit(100));
         } else {
-            // Public unauthenticated visitors only fetch public posts (UDF-AUD-48)
-            q = query(blogCol, where('isPrivate', '==', false), orderBy('timestamp', 'desc'));
+            // Public unauthenticated visitors only fetch public posts (UDF-AUD-48, UDF-AUD-346)
+            q = query(blogCol, where('isPrivate', '==', false), orderBy('timestamp', 'desc'), limit(100));
         }
 
         let snap;
@@ -37,11 +37,20 @@ export const getBlogPosts = async (): Promise<BlogPost[]> => {
         } catch (queryErr: any) {
             // Fallback for public visitors if composite index is building: fetch without orderBy and sort in memory
             if (!isAuth) {
-                const fallbackQ = query(blogCol, where('isPrivate', '==', false));
+                const fallbackQ = query(blogCol, where('isPrivate', '==', false), limit(100));
                 snap = await getDocs(fallbackQ);
             } else {
                 throw queryErr;
             }
+        }
+
+        // Auto-backfill missing isPrivate field on legacy posts when an authenticated admin loads them (UDF-AUD-48)
+        if (isAuth && snap && !snap.empty) {
+            snap.docs.forEach((docSnap) => {
+                if (docSnap.data().isPrivate === undefined) {
+                    updateDoc(docSnap.ref, { isPrivate: false }).catch(() => { });
+                }
+            });
         }
 
         const posts = snap.docs.map(doc => {

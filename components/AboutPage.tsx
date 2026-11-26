@@ -4,11 +4,15 @@ import PublicHeader from './common/PublicHeader';
 import PublicFooter from './common/PublicFooter';
 import { ShieldCheck, MapPin, Users, Award, Shield, CheckCircle, ArrowLeft } from 'lucide-react';
 import { getWebsiteConfig, WebsiteServiceData } from '../src/services/websiteService';
+import { getPublicStats } from '../src/services/statsService';
+import { getSites } from '../src/services/siteService';
 import SEOHead from '../src/components/common/SEOHead';
 
 const AboutPage: React.FC = () => {
     const navigate = useNavigate();
     const [config, setConfig] = useState<WebsiteServiceData | null>(null);
+    const [liveEmployeesCount, setLiveEmployeesCount] = useState<number>(0);
+    const [liveSitesCount, setLiveSitesCount] = useState<number>(0);
 
     useEffect(() => {
         window.scrollTo(0, 0);
@@ -16,9 +20,15 @@ const AboutPage: React.FC = () => {
 
         const loadData = async () => {
             try {
-                const data = await getWebsiteConfig();
-                if (isMounted && data) {
-                    setConfig(data);
+                const [data, stats, sites] = await Promise.all([
+                    getWebsiteConfig(),
+                    getPublicStats().catch(() => ({ totalEmployees: 0, lastUpdated: '' })),
+                    getSites().catch(() => [])
+                ]);
+                if (isMounted) {
+                    if (data) setConfig(data);
+                    setLiveEmployeesCount(Number(stats?.totalEmployees || 0));
+                    setLiveSitesCount((sites || []).filter(s => s && s.status === 'Active').length);
                 }
             } catch (err) {
                 console.error("Failed to load about page config", err);
@@ -117,13 +127,17 @@ const AboutPage: React.FC = () => {
                             <div className="grid grid-cols-2 gap-6 border-t border-blue-500/30 pt-6">
                                 <div>
                                     <span className="text-3xl font-extrabold text-white block">
-                                        {config?.aboutActiveOfficersCount ? `${config.aboutActiveOfficersCount.toLocaleString()}+` : '15,000+'}
+                                        {config?.aboutActiveOfficersCount
+                                            ? `${config.aboutActiveOfficersCount.toLocaleString()}+`
+                                            : (liveEmployeesCount > 0 ? `${liveEmployeesCount.toLocaleString()}+` : 'Verified Force')}
                                     </span>
                                     <span className="text-[10px] text-blue-200 uppercase font-bold tracking-wider">Active Guards</span>
                                 </div>
                                 <div>
                                     <span className="text-3xl font-extrabold text-white block">
-                                        {config?.aboutSecuredSitesCount ? `${config.aboutSecuredSitesCount.toLocaleString()}+` : '800+'}
+                                        {config?.aboutSecuredSitesCount
+                                            ? `${config.aboutSecuredSitesCount.toLocaleString()}+`
+                                            : (liveSitesCount > 0 ? `${liveSitesCount.toLocaleString()}+` : 'Multi-Site')}
                                     </span>
                                     <span className="text-[10px] text-blue-200 uppercase font-bold tracking-wider">Client Sites</span>
                                 </div>

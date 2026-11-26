@@ -16,9 +16,13 @@ const hashPassword = async (password) => {
 const verifyPassword = async (plainText, hash) => {
     // Handle legacy SHA-256 hashes during migration period
     if (hash && hash.length === 64 && !hash.startsWith('$2')) {
-        // It's a legacy SHA-256 hex hash — compare and upgrade on next login
+        // Requires LEGACY_SHA256_SALT env variable when verifying unmigrated legacy SHA-256 hashes (UDF-AUD-19)
         const crypto = require('crypto');
-        const legacySalt = process.env.LEGACY_SHA256_SALT || 'UDF_PORTAL_SALT_2026_!!';
+        const legacySalt = process.env.LEGACY_SHA256_SALT;
+        if (!legacySalt) {
+            console.warn('[SECURITY] LEGACY_SHA256_SALT environment variable is not set; skipping legacy SHA-256 comparison.');
+            return false;
+        }
         const sha256 = crypto.createHash('sha256').update(plainText + legacySalt).digest('hex');
         return sha256 === hash;
     }
@@ -72,6 +76,271 @@ function checkLookupRateLimit(identifier) {
 
     record.count++;
     return true;
+}
+
+const NON_ADMIN_ROLE_IDS = new Set(['role-security-guard', 'role-bgv-vendor', 'role-viewer', 'guest']);
+const SUPER_ADMIN_ROLE_IDS = new Set(['role-super-admin', 'super-admin']);
+
+function resolveClientIp(request) {
+    const rawReq = request && request.rawRequest ? request.rawRequest : {};
+    // Do NOT trust client-spoofable headers (cf-connecting-ip / x-forwarded-for) ahead of rawRequest.ip (UDF-AUD-232/228)
+    const ip = rawReq.ip || (rawReq.socket && rawReq.socket.remoteAddress) || (rawReq.connection && rawReq.connection.remoteAddress) || 'unknown_ip';
+    return String(ip).split(',')[0].trim();
+}
+
+async function checkDistributedRateLimit(db, bucketKey, maxAttempts = 10, windowMs = 60 * 1000) {
+    const safeKey = String(bucketKey || 'unknown').replace(/[^a-zA-Z0-9_.-]/g, '_').slice(0, 120);
+    const limitRef = db.collection('ip_rate_limits').doc(`rl_${safeKey}`);
+    const now = Date.now();
+
+    return db.runTransaction(async (tx) => {
+        const snap = await tx.get(limitRef);
+        const data = snap.exists ? (snap.data() || {}) : {};
+        if (data.blockedUntil && data.blockedUntil > now) {
+            return { allowed: false, count: data.count || maxAttempts, blockedUntil: data.blockedUntil };
+        }
+        const windowStart = Number(data.windowStart || 0);
+        const expired = !snap.exists || (windowMs > 0 && now - windowStart > windowMs);
+        const nextCount = expired ? 1 : Number(data.count || 0) + 1;
+        if (nextCount > maxAttempts) {
+            return { allowed: false, count: nextCount, blockedUntil: data.blockedUntil || (now + windowMs) };
+        }
+        tx.set(limitRef, {
+            key: safeKey,
+            count: nextCount,
+            windowStart: expired ? now : windowStart,
+            lastAttemptAt: admin.firestore.FieldValue.serverTimestamp()
+        }, { merge: true });
+        return { allowed: true, count: nextCount };
+    });
+}
+
+async function resolveStaffAuthz(db, uid, token = {}, options = {}) {
+    if (!uid) {
+        throw new functions.https.HttpsError('unauthenticated', 'Authentication is required.');
+    }
+    if (token.firebase?.sign_in_provider === 'anonymous' || token.provider_id === 'anonymous') {
+        throw new functions.https.HttpsError('permission-denied', 'Anonymous sessions are not authorized for this action.');
+    }
+
+    const [saSnap, stSnap, uSnap] = await Promise.all([
+        db.collection('staff_accounts').doc(uid).get(),
+        db.collection('staff').doc(uid).get(),
+        db.collection('users').doc(uid).get()
+    ]);
+
+    const staffDoc = saSnap.exists ? saSnap.data() : (stSnap.exists ? stSnap.data() : (uSnap.exists ? uSnap.data() : null));
+    const docDisabled = Boolean(staffDoc && (staffDoc.isDisabled === true || staffDoc.isActive === false));
+    if (token.isDisabled === true || docDisabled) {
+        throw new functions.https.HttpsError('permission-denied', 'Account is disabled or inactive.');
+    }
+
+    const roleId = (staffDoc && staffDoc.roleId) || (!staffDoc ? (token.roleId || '') : '');
+    let roleData = null;
+    let roleDisabled = false;
+    let permissions = [];
+
+    if (roleId) {
+        const roleSnap = await db.collection('roles').doc(roleId).get();
+        if (roleSnap.exists) {
+            roleData = roleSnap.data() || {};
+            if (roleData.isDisabled === true) {
+                roleDisabled = true;
+            } else if (Array.isArray(roleData.permissions)) {
+                permissions = [...roleData.permissions];
+            }
+        }
+    }
+
+    if (!roleDisabled && staffDoc && staffDoc.permissionOverrides && typeof staffDoc.permissionOverrides === 'object') {
+        for (const [pKey, pVal] of Object.entries(staffDoc.permissionOverrides)) {
+            if (pVal === true && !permissions.includes(pKey)) {
+                permissions.push(pKey);
+            } else if (pVal === false) {
+                permissions = permissions.filter(p => p !== pKey);
+            }
+        }
+    } else if (!staffDoc && !roleDisabled && Array.isArray(token.permissions)) {
+        permissions = [...token.permissions];
+    }
+
+    const hasSuperRole = SUPER_ADMIN_ROLE_IDS.has(roleId) || (Array.isArray(staffDoc?.roles) && staffDoc.roles.some(r => SUPER_ADMIN_ROLE_IDS.has(r)));
+    const claimSuperAdmin = !staffDoc && token.isSuperAdmin === true;
+    const isSuperAdmin = !roleDisabled && (hasSuperRole || claimSuperAdmin);
+    const isBgvVendor = !roleDisabled && Boolean(staffDoc) && (roleId === 'role-bgv-vendor' || permissions.includes('BGV_VENDOR'));
+    const isEmployeeDoc = Boolean(staffDoc && staffDoc.type === 'Employee');
+    const isActiveStaff = !roleDisabled && (isSuperAdmin || (Boolean(staffDoc) && !isEmployeeDoc && !NON_ADMIN_ROLE_IDS.has(roleId)));
+
+    if (!options.allowEmployee && !isActiveStaff) {
+        throw new functions.https.HttpsError('permission-denied', 'Active staff or administrator authorization is required.');
+    }
+
+    const sitesManagedSet = new Set(
+        staffDoc && Array.isArray(staffDoc.sitesManaged)
+            ? staffDoc.sitesManaged.filter(Boolean)
+            : (!staffDoc && isSuperAdmin && Array.isArray(token.sitesManaged) ? token.sitesManaged.filter(Boolean) : [])
+    );
+
+    if (options.includeSupervisorSites && isActiveStaff && !isSuperAdmin) {
+        try {
+            const sitesSnap = await db.collection('settings').doc('sites').get();
+            if (sitesSnap.exists) {
+                const candidateIds = new Set(
+                    [uid, staffDoc?.id, staffDoc?.username, staffDoc?.usernameLower, staffDoc?.employeeId]
+                        .filter(Boolean)
+                        .map(v => String(v).trim())
+                );
+                const candidateLower = new Set(Array.from(candidateIds).map(v => v.toLowerCase()));
+                const siteList = sitesSnap.data().sites || [];
+                for (const s of siteList) {
+                    if (!s || !s.id) continue;
+                    const sups = Array.isArray(s.supervisorIds) ? s.supervisorIds : [s.supervisorId].filter(Boolean);
+                    if (sups.some(sup => candidateIds.has(String(sup).trim()) || candidateLower.has(String(sup).trim().toLowerCase()))) {
+                        sitesManagedSet.add(s.id);
+                    }
+                }
+            }
+        } catch (siteLookupErr) {
+            console.warn('[resolveStaffAuthz] Failed site supervisor union:', siteLookupErr.message);
+        }
+    }
+
+    return {
+        uid,
+        name: (staffDoc && (staffDoc.name || staffDoc.fullName || staffDoc.displayName)) || token.name || token.email || 'Admin',
+        email: (staffDoc && staffDoc.email) || token.email || '',
+        roleId,
+        roleName: (roleData && roleData.name) || roleId || (isSuperAdmin ? 'Super Admin' : 'Staff'),
+        roleDisabled,
+        isSuperAdmin,
+        isActiveStaff,
+        isBgvVendor,
+        permissions,
+        sitesManaged: Array.from(sitesManagedSet),
+        staffDoc
+    };
+}
+
+async function assertPortalWritable(db, isSuperAdmin = false) {
+    if (isSuperAdmin) return;
+    const pcSnap = await db.collection('settings').doc('portal_config').get();
+    if (!pcSnap.exists) return;
+    const pc = pcSnap.data() || {};
+    if (pc.manualEmergencyLock === true) {
+        throw new functions.https.HttpsError('failed-precondition', 'System is currently in Emergency Lock mode. Only a Super Administrator can unlock or modify records.');
+    }
+    if (pc.manualReadOnly === true) {
+        throw new functions.https.HttpsError('failed-precondition', 'System is currently in Read-Only maintenance mode. Mutations are temporarily disabled.');
+    }
+}
+
+function collectRecordSiteIds(data) {
+    if (!data || typeof data !== 'object') return [];
+    const siteSet = new Set();
+    if (data.currentSiteId) siteSet.add(data.currentSiteId);
+    if (data.siteId) siteSet.add(data.siteId);
+    if (Array.isArray(data.assignedSiteIds)) {
+        data.assignedSiteIds.forEach(s => { if (s) siteSet.add(s); });
+    }
+    return Array.from(siteSet);
+}
+
+function assertStaffHasSiteAccess(authz, recordSiteIds, globalScopePerms, denyMessage) {
+    if (authz.isSuperAdmin) return;
+    const hasGlobalScope = (globalScopePerms || []).some(p => authz.permissions.includes(p));
+    if (hasGlobalScope) return;
+    const sitesArr = Array.isArray(recordSiteIds) ? recordSiteIds.filter(Boolean) : [];
+    if (sitesArr.length === 0 || !sitesArr.some(s => authz.sitesManaged.includes(s))) {
+        throw new functions.https.HttpsError('permission-denied', denyMessage || 'You do not have site management authority for this record.');
+    }
+}
+
+async function verifyCorrectionSessionHmac(db, correctionToken, sessionToken, candidateTargetIds = []) {
+    if (!correctionToken || typeof correctionToken !== 'string' || !sessionToken || typeof sessionToken !== 'string') {
+        return { valid: false, reason: 'missing_tokens' };
+    }
+    const cleanToken = correctionToken.trim();
+    const docSnap = await db.collection('correction_requests').doc(cleanToken).get();
+    if (!docSnap.exists) return { valid: false, reason: 'not_found' };
+    const reqData = docSnap.data() || {};
+    if (reqData.status !== 'pending') return { valid: false, reason: 'not_pending' };
+
+    if (reqData.expiresAt) {
+        const expiryDate = reqData.expiresAt.toDate ? reqData.expiresAt.toDate() : new Date(reqData.expiresAt);
+        if (expiryDate < new Date()) return { valid: false, reason: 'expired' };
+    }
+
+    if (reqData.activeSessionToken && sessionToken !== reqData.activeSessionToken) {
+        return { valid: false, reason: 'superseded' };
+    }
+
+    const hmacSecret = process.env.CORRECTION_HMAC_SECRET;
+    if (!hmacSecret) {
+        console.error('[SECURITY FATAL] CORRECTION_HMAC_SECRET environment variable is missing.');
+        return { valid: false, reason: 'server_config' };
+    }
+
+    const crypto = require('crypto');
+    const [tokenHash, tsStr] = String(sessionToken).split('.');
+    const timestamp = parseInt(tsStr, 10);
+    if (!tokenHash || isNaN(timestamp) || (Date.now() - timestamp > 2 * 60 * 60 * 1000)) {
+        return { valid: false, reason: 'session_expired' };
+    }
+
+    const expectedPayload = `${cleanToken}:${timestamp}:${reqData.targetId}`;
+    const expectedHash = crypto.createHmac('sha256', hmacSecret).update(expectedPayload).digest('hex');
+    const providedBuf = Buffer.from(tokenHash, 'utf8');
+    const expectedBuf = Buffer.from(expectedHash, 'utf8');
+    if (providedBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(providedBuf, expectedBuf)) {
+        return { valid: false, reason: 'invalid_hmac' };
+    }
+
+    if (Array.isArray(candidateTargetIds) && candidateTargetIds.length > 0) {
+        const allowedTargets = new Set(
+            [reqData.targetId, reqData.submissionId, reqData.employeeId, reqData.portalId]
+                .filter(Boolean)
+                .map(v => String(v).trim())
+        );
+        const matched = candidateTargetIds.some(id => allowedTargets.has(String(id).trim()));
+        if (!matched) {
+            return { valid: false, reason: 'target_mismatch' };
+        }
+    }
+
+    return { valid: true, reqData, docRef: docSnap.ref };
+}
+
+function isRoleAssignedToSiteServer(roleId, siteObj, activeStaffList, rolesMap, modId = '') {
+    if (!roleId) return true;
+    if (SUPER_ADMIN_ROLE_IDS.has(roleId) || roleId === 'role-hr-manager') return true;
+    const roleData = rolesMap.get(roleId);
+    if (roleData && roleData.isDisabled === true) return false;
+
+    const rPerms = roleData && Array.isArray(roleData.permissions) ? roleData.permissions : [];
+    const globalPerms = new Set(['MANAGE_ALL_SITES', 'EMPLOYEES_VIEW_SCOPE_ALL', 'SUBMISSIONS_VIEW_SCOPE_ALL']);
+    if (modId) globalPerms.add(`${modId}_VIEW_SCOPE_ALL`);
+    if (rPerms.some(p => globalPerms.has(p))) return true;
+
+    const matchingStaff = activeStaffList.filter(s => s && s.roleId === roleId);
+    if (matchingStaff.length === 0) return false;
+    if (!siteObj || !siteObj.id) return true;
+
+    const supIds = new Set(
+        (Array.isArray(siteObj.supervisorIds) ? siteObj.supervisorIds : [siteObj.supervisorId])
+            .filter(Boolean)
+            .map(v => String(v).trim().toLowerCase())
+    );
+
+    return matchingStaff.some(s => {
+        if (s.permissionOverrides && typeof s.permissionOverrides === 'object') {
+            for (const gp of globalPerms) {
+                if (s.permissionOverrides[gp] === true) return true;
+            }
+        }
+        if (Array.isArray(s.sitesManaged) && s.sitesManaged.includes(siteObj.id)) return true;
+        const staffKeys = [s.id, s.uid, s.username, s.usernameLower].filter(Boolean).map(v => String(v).trim().toLowerCase());
+        return staffKeys.some(k => supIds.has(k));
+    });
 }
 
 // Secure server-side password hashing using bcrypt (cost 12)
@@ -260,43 +529,74 @@ async function resolveExistingAuthEmailConflict(db, normalizedEmail) {
     await admin.auth().deleteUser(uid);
 }
 
+function assertValidStaffPassword(password) {
+    if (
+        typeof password !== 'string' ||
+        password.length < 8 ||
+        password.length > 72 ||
+        !/[A-Z]/.test(password) ||
+        !/[a-z]/.test(password) ||
+        !/([0-9]|[^A-Za-z0-9])/.test(password)
+    ) {
+        throw new functions.https.HttpsError(
+            'invalid-argument',
+            'Staff password must be at least 8 characters and include uppercase, lowercase, and a number or symbol.'
+        );
+    }
+}
+
 // Create a staff user
 exports.createStaffUser = secureOnCall(async (request) => {
     if (!request.auth) {
         throw new functions.https.HttpsError('unauthenticated', 'Must be authenticated');
     }
 
-    // SECURITY: Only SuperAdmins can create Staff users. Check staff_accounts first, fallback to users.
-    let callerDoc = await admin.firestore().collection('staff_accounts').doc(request.auth.uid).get();
-    if (!callerDoc.exists) {
-        callerDoc = await admin.firestore().collection('users').doc(request.auth.uid).get();
-    }
-    if (!callerDoc.exists || callerDoc.data().roleId !== 'role-super-admin' || callerDoc.data().isDisabled === true || callerDoc.data().isActive === false) {
+    const db = admin.firestore();
+    const callerAuthz = await resolveStaffAuthz(db, request.auth.uid, request.auth.token || {});
+    if (!callerAuthz.isSuperAdmin) {
         throw new functions.https.HttpsError('permission-denied', 'Only active SuperAdmins can create Staff accounts.');
     }
+    await assertPortalWritable(db, true);
 
-    const { email, password, name, username, roleId } = request.data;
+    const { email, password, name, username, roleId } = request.data || {};
 
     if (!email || !password || !name || !username || !roleId) {
         throw new functions.https.HttpsError('invalid-argument', 'Missing required fields');
     }
 
-    const normalizedEmail = email.toLowerCase().trim();
+    // Enforce staff password complexity: 8+ chars with uppercase, lowercase, and number/special char (UDF-AUD-400)
+    assertValidStaffPassword(password);
+
+    const normalizedEmail = String(email).toLowerCase().trim();
+    const cleanUsername = String(username).trim();
+    const lowerUsername = cleanUsername.toLowerCase();
 
     try {
-        // SYSTEMIC FIX: Check all collections for collision BEFORE creating auth user
-        const db = admin.firestore();
-        const [userSnap, staffSnapCurrent, legacyStaffSnap, empSnap, empLinkedSnap, empNestedSnap] = await Promise.all([
+        // SYSTEMIC FIX: Check email AND username/usernameLower collisions BEFORE creating auth user (UDF-AUD-245)
+        const [
+            userSnap, staffSnapCurrent, legacyStaffSnap, empSnap, empLinkedSnap, empNestedSnap,
+            saUserLower, saUserExact, stUserLower, stUserExact, uUserLower, uUserExact
+        ] = await Promise.all([
             db.collection('users').where('email', '==', normalizedEmail).limit(1).get(),
             db.collection('staff_accounts').where('email', '==', normalizedEmail).limit(1).get(),
             db.collection('staff').where('email', '==', normalizedEmail).limit(1).get(),
             db.collection('employees').where('email', '==', normalizedEmail).limit(1).get(),
             db.collection('employees').where('linkedGoogleEmail', '==', normalizedEmail).limit(1).get(),
             db.collection('employees').where('profileData.personalDetails.email', '==', normalizedEmail).limit(1).get(),
+            db.collection('staff_accounts').where('usernameLower', '==', lowerUsername).limit(1).get(),
+            db.collection('staff_accounts').where('username', 'in', [cleanUsername, lowerUsername]).limit(1).get(),
+            db.collection('staff').where('usernameLower', '==', lowerUsername).limit(1).get(),
+            db.collection('staff').where('username', 'in', [cleanUsername, lowerUsername]).limit(1).get(),
+            db.collection('users').where('usernameLower', '==', lowerUsername).limit(1).get(),
+            db.collection('users').where('username', 'in', [cleanUsername, lowerUsername]).limit(1).get(),
         ]);
 
         if (!userSnap.empty || !staffSnapCurrent.empty || !legacyStaffSnap.empty || !empSnap.empty || !empLinkedSnap.empty || !empNestedSnap.empty) {
             throw new functions.https.HttpsError('already-exists', 'Email is already registered as Admin, Staff, or Employee.');
+        }
+
+        if (!saUserLower.empty || !saUserExact.empty || !stUserLower.empty || !stUserExact.empty || !uUserLower.empty || !uUserExact.empty) {
+            throw new functions.https.HttpsError('already-exists', `Username "${cleanUsername}" is already taken.`);
         }
 
         const createAuthPayload = {
@@ -316,12 +616,13 @@ exports.createStaffUser = secureOnCall(async (request) => {
 
         const staffData = {
             id: userRecord.uid,
-            username: username,
-            usernameLower: (username || '').toLowerCase().trim(),
+            username: cleanUsername,
+            usernameLower: lowerUsername,
             email: normalizedEmail,
             name: name,
             roleId: roleId,
             isDisabled: false,
+            mustChangePassword: true,
             createdAt: admin.firestore.FieldValue.serverTimestamp(),
         };
 
@@ -402,25 +703,33 @@ exports.setStaffUserStatus = secureOnCall(async (request) => {
         throw new functions.https.HttpsError('unauthenticated', 'Must be authenticated');
     }
 
-    // SECURITY: Only SuperAdmins can manage staff status. Check staff_accounts first, fallback to users.
-    let callerDoc = await admin.firestore().collection('staff_accounts').doc(request.auth.uid).get();
-    if (!callerDoc.exists) {
-        callerDoc = await admin.firestore().collection('users').doc(request.auth.uid).get();
-    }
-    if (!callerDoc.exists || callerDoc.data().roleId !== 'role-super-admin' || callerDoc.data().isDisabled === true || callerDoc.data().isActive === false) {
+    const db = admin.firestore();
+    const callerAuthz = await resolveStaffAuthz(db, request.auth.uid, request.auth.token || {});
+    if (!callerAuthz.isSuperAdmin) {
         throw new functions.https.HttpsError('permission-denied', 'Only SuperAdmins can manage staff status.');
     }
 
-    const { uid, isDisabled } = request.data;
+    const { uid, isDisabled } = request.data || {};
     if (!uid || isDisabled === undefined) {
         throw new functions.https.HttpsError('invalid-argument', 'Missing required fields: uid or isDisabled');
     }
 
+    // Prevent self-modification and cross-SuperAdmin tampering (UDF-AUD-239)
+    if (uid === request.auth.uid) {
+        throw new functions.https.HttpsError('permission-denied', 'Cannot modify your own account status.');
+    }
+    const [targetStaffSnap, targetUserSnap] = await Promise.all([
+        db.collection('staff_accounts').doc(uid).get(),
+        db.collection('users').doc(uid).get()
+    ]);
+    const targetDoc = targetStaffSnap.exists ? targetStaffSnap.data() : (targetUserSnap.exists ? targetUserSnap.data() : null);
+    if (targetDoc && SUPER_ADMIN_ROLE_IDS.has(targetDoc.roleId)) {
+        throw new functions.https.HttpsError('permission-denied', 'Cannot modify another SuperAdmin account status.');
+    }
+
     try {
-        const db = admin.firestore();
-        
         // 1. Update Firebase Auth status
-        await admin.auth().updateUser(uid, { disabled: isDisabled });
+        await admin.auth().updateUser(uid, { disabled: Boolean(isDisabled) });
         if (isDisabled) {
             // Revoke active refresh tokens immediately (UDF-AUD-179)
             await admin.auth().revokeRefreshTokens(uid).catch(() => {});
@@ -428,13 +737,12 @@ exports.setStaffUserStatus = secureOnCall(async (request) => {
 
         // 2. Update Firestore record in staff_accounts and users if exists
         await db.collection('staff_accounts').doc(uid).set({
-            isDisabled,
+            isDisabled: Boolean(isDisabled),
             claimsUpdatedAt: admin.firestore.FieldValue.serverTimestamp()
         }, { merge: true });
-        const legacyDoc = await db.collection('users').doc(uid).get();
-        if (legacyDoc.exists) {
+        if (targetUserSnap.exists) {
             await db.collection('users').doc(uid).update({
-                isDisabled,
+                isDisabled: Boolean(isDisabled),
                 claimsUpdatedAt: admin.firestore.FieldValue.serverTimestamp()
             });
         }
@@ -442,6 +750,7 @@ exports.setStaffUserStatus = secureOnCall(async (request) => {
         return { success: true, message: `User status set to ${isDisabled ? 'Disabled' : 'Enabled'} successfully` };
     } catch (error) {
         console.error('Error toggling staff user status:', error);
+        if (error instanceof functions.https.HttpsError) throw error;
         throw new functions.https.HttpsError('internal', error.message || 'Internal server error');
     }
 });
@@ -452,28 +761,122 @@ exports.resetStaffUserPassword = secureOnCall(async (request) => {
         throw new functions.https.HttpsError('unauthenticated', 'Must be authenticated');
     }
 
-    // SECURITY: Only SuperAdmins can reset staff passwords. Check staff_accounts first, fallback to users.
-    let callerDoc = await admin.firestore().collection('staff_accounts').doc(request.auth.uid).get();
-    if (!callerDoc.exists) {
-        callerDoc = await admin.firestore().collection('users').doc(request.auth.uid).get();
-    }
-    if (!callerDoc.exists || callerDoc.data().roleId !== 'role-super-admin' || callerDoc.data().isDisabled === true || callerDoc.data().isActive === false) {
+    const db = admin.firestore();
+    const callerAuthz = await resolveStaffAuthz(db, request.auth.uid, request.auth.token || {});
+    if (!callerAuthz.isSuperAdmin) {
         throw new functions.https.HttpsError('permission-denied', 'Only SuperAdmins can reset staff passwords.');
     }
 
-    const { uid, password } = request.data;
+    const { uid, password } = request.data || {};
     if (!uid || !password) {
         throw new functions.https.HttpsError('invalid-argument', 'Missing required fields: uid or password');
     }
 
+    // Enforce password complexity (UDF-AUD-400)
+    assertValidStaffPassword(password);
+
+    // Prevent self-modification and cross-SuperAdmin tampering (UDF-AUD-239)
+    if (uid === request.auth.uid) {
+        throw new functions.https.HttpsError('permission-denied', 'Cannot reset your own SuperAdmin password via this endpoint.');
+    }
+    const [targetStaffSnap, targetLegacyStaffSnap, targetUserSnap] = await Promise.all([
+        db.collection('staff_accounts').doc(uid).get(),
+        db.collection('staff').doc(uid).get(),
+        db.collection('users').doc(uid).get()
+    ]);
+    const targetDoc = targetStaffSnap.exists
+        ? targetStaffSnap.data()
+        : (targetLegacyStaffSnap.exists ? targetLegacyStaffSnap.data() : (targetUserSnap.exists ? targetUserSnap.data() : null));
+    if (targetDoc && SUPER_ADMIN_ROLE_IDS.has(targetDoc.roleId)) {
+        throw new functions.https.HttpsError('permission-denied', 'Cannot reset another SuperAdmin account password.');
+    }
+
     try {
-        // Update Firebase Auth password
+        // Update Firebase Auth password and revoke refresh tokens
         await admin.auth().updateUser(uid, { password });
+        await admin.auth().revokeRefreshTokens(uid).catch(() => {});
+
+        const resetBatch = db.batch();
+        const resetFlags = {
+            mustChangePassword: true,
+            passwordResetAt: admin.firestore.FieldValue.serverTimestamp(),
+        };
+        if (targetStaffSnap.exists) resetBatch.update(targetStaffSnap.ref, resetFlags);
+        if (targetLegacyStaffSnap.exists) resetBatch.update(targetLegacyStaffSnap.ref, resetFlags);
+        if (targetUserSnap.exists) resetBatch.update(targetUserSnap.ref, resetFlags);
+        await resetBatch.commit();
 
         return { success: true, message: 'Password updated successfully' };
     } catch (error) {
         console.error('Error resetting staff user password:', error);
+        if (error instanceof functions.https.HttpsError) throw error;
         throw new functions.https.HttpsError('internal', error.message || 'Internal server error');
+    }
+});
+
+// Staff user completes mandatory first-login / post-reset password change (UDF-AUD-400)
+exports.completeOwnStaffPasswordChange = secureOnCall(async (request) => {
+    if (!request.auth) {
+        throw new functions.https.HttpsError('unauthenticated', 'Must be authenticated');
+    }
+
+    const uid = request.auth.uid;
+    const token = request.auth.token || {};
+    const db = admin.firestore();
+    const callerAuthz = await resolveStaffAuthz(db, uid, token);
+    await assertPortalWritable(db, callerAuthz.isSuperAdmin);
+
+    const authTimeSec = Number(token.auth_time || 0);
+    const nowSec = Math.floor(Date.now() / 1000);
+    if (!authTimeSec || (nowSec - authTimeSec) > 300) {
+        throw new functions.https.HttpsError(
+            'failed-precondition',
+            'Recent re-authentication is required before updating your password.'
+        );
+    }
+
+    const { newPassword } = request.data || {};
+    assertValidStaffPassword(newPassword);
+
+    try {
+        await admin.auth().updateUser(uid, { password: newPassword });
+
+        const [saSnap, stSnap, uSnap] = await Promise.all([
+            db.collection('staff_accounts').doc(uid).get(),
+            db.collection('staff').doc(uid).get(),
+            db.collection('users').doc(uid).get(),
+        ]);
+
+        const batch = db.batch();
+        const clearFlags = {
+            mustChangePassword: false,
+            passwordChangedAt: admin.firestore.FieldValue.serverTimestamp(),
+        };
+        if (saSnap.exists) batch.update(saSnap.ref, clearFlags);
+        if (stSnap.exists) batch.update(stSnap.ref, clearFlags);
+        if (uSnap.exists) batch.update(uSnap.ref, clearFlags);
+
+        const auditRef = db.collection('audit_logs').doc();
+        batch.set(auditRef, {
+            action: 'PASSWORD_CHANGE',
+            actionType: 'UPDATE',
+            category: 'AUTH',
+            module: 'AUTH',
+            targetModule: 'AUTH',
+            targetId: uid,
+            actorId: uid,
+            actorEmail: callerAuthz.email || token.email || 'Staff',
+            actorName: callerAuthz.name || 'Staff',
+            details: `Staff user ${callerAuthz.name || callerAuthz.email || uid} completed mandatory password change.`,
+            timestamp: admin.firestore.FieldValue.serverTimestamp(),
+        });
+
+        await batch.commit();
+        return { success: true };
+    } catch (error) {
+        console.error('Error completing staff password change:', error);
+        if (error instanceof functions.https.HttpsError) throw error;
+        throw new functions.https.HttpsError('internal', error.message || 'Failed to update password');
     }
 });
 
@@ -481,65 +884,68 @@ exports.resetStaffUserPassword = secureOnCall(async (request) => {
 // EMPLOYEE AUTH FUNCTIONS
 // ─────────────────────────────────────────────────────────────────────────────
 
-// Helper: get and increment failed attempt counter. Returns true if locked.
-async function checkAndIncrementFailedAttempts(db, employeeId) {
-    const attemptsRef = db.collection('_auth_attempts').doc(employeeId);
-    const attemptsDoc = await attemptsRef.get();
-    
+// Transactional helper: get and increment failed attempt counter atomically (UDF-AUD-240)
+async function checkAndIncrementFailedAttempts(db, key) {
+    const safeKey = String(key || '').replace(/[^a-zA-Z0-9_.-]/g, '_');
+    const attemptsRef = db.collection('_auth_attempts').doc(safeKey);
     const now = Date.now();
     const LOCK_DURATION_MS = 60 * 60 * 1000; // 1 hour
     const MAX_ATTEMPTS = 3;
 
-    if (attemptsDoc.exists) {
-        const data = attemptsDoc.data();
-        if (data.lockedUntil && data.lockedUntil > now) {
-            return true; // Still locked
-        }
-        const newCount = (data.count || 0) + 1;
-        if (newCount >= MAX_ATTEMPTS) {
-            await attemptsRef.set({ count: newCount, lockedUntil: now + LOCK_DURATION_MS });
+    return db.runTransaction(async (tx) => {
+        const attemptsDoc = await tx.get(attemptsRef);
+        if (attemptsDoc.exists) {
+            const data = attemptsDoc.data() || {};
+            if (data.lockedUntil && data.lockedUntil > now) {
+                return true; // Still locked
+            }
+            const expired = Boolean(data.lockedUntil && data.lockedUntil <= now);
+            const newCount = expired ? 1 : (data.count || 0) + 1;
+            if (newCount >= MAX_ATTEMPTS) {
+                tx.set(attemptsRef, { count: newCount, lockedUntil: now + LOCK_DURATION_MS });
+            } else {
+                tx.set(attemptsRef, { count: newCount, lockedUntil: null });
+            }
         } else {
-            await attemptsRef.set({ count: newCount, lockedUntil: null });
+            tx.set(attemptsRef, { count: 1, lockedUntil: null });
         }
-    } else {
-        await attemptsRef.set({ count: 1, lockedUntil: null });
-    }
-    return false;
+        return false;
+    });
 }
 
-async function clearFailedAttempts(db, employeeId) {
-    await db.collection('_auth_attempts').doc(employeeId).delete();
+async function clearFailedAttempts(db, key) {
+    const safeKey = String(key || '').replace(/[^a-zA-Z0-9_.-]/g, '_');
+    await db.collection('_auth_attempts').doc(safeKey).delete().catch(() => {});
 }
 
-// Daily rate limiter for Claim Profile (max 3 attempts per 24 hours per employee ID)
+// Transactional daily rate limiter for Claim Profile: max 3 attempts per 24h; locks after 3 failures (UDF-AUD-240 / UDF-AUD-17)
 async function checkClaimDailyAttempts(db, employeeId) {
-    const attemptsRef = db.collection('_auth_attempts').doc(`claim_${employeeId}`);
-    const snap = await attemptsRef.get();
+    const safeId = String(employeeId || '').replace(/[^a-zA-Z0-9_.-]/g, '_');
+    const attemptsRef = db.collection('_auth_attempts').doc(`claim_${safeId}`);
     const now = Date.now();
     const ONE_DAY_MS = 24 * 60 * 60 * 1000;
     const MAX_DAILY_ATTEMPTS = 3;
 
-    if (snap.exists) {
-        const data = snap.data();
-        if (data.firstAttemptAt && (now - data.firstAttemptAt > ONE_DAY_MS)) {
-            await attemptsRef.set({ count: 1, firstAttemptAt: now, lockedUntil: null });
-            return false;
-        }
-        if (data.lockedUntil && data.lockedUntil > now) {
-            return true;
-        }
-        const newCount = (data.count || 0) + 1;
-        if (newCount >= MAX_DAILY_ATTEMPTS) {
-            await attemptsRef.set({ count: newCount, firstAttemptAt: data.firstAttemptAt || now, lockedUntil: (data.firstAttemptAt || now) + ONE_DAY_MS });
-            return true;
+    return db.runTransaction(async (tx) => {
+        const snap = await tx.get(attemptsRef);
+        if (snap.exists) {
+            const data = snap.data() || {};
+            if (data.firstAttemptAt && (now - data.firstAttemptAt > ONE_DAY_MS)) {
+                tx.set(attemptsRef, { count: 1, firstAttemptAt: now, lockedUntil: null });
+                return false;
+            }
+            if (data.lockedUntil && data.lockedUntil > now) {
+                return true;
+            }
+            const newCount = (data.count || 0) + 1;
+            const lockedUntil = newCount >= MAX_DAILY_ATTEMPTS ? (data.firstAttemptAt || now) + ONE_DAY_MS : null;
+            tx.set(attemptsRef, { count: newCount, firstAttemptAt: data.firstAttemptAt || now, lockedUntil });
+            return newCount > MAX_DAILY_ATTEMPTS;
         } else {
-            await attemptsRef.set({ count: newCount, firstAttemptAt: data.firstAttemptAt || now, lockedUntil: null });
+            tx.set(attemptsRef, { count: 1, firstAttemptAt: now, lockedUntil: null });
             return false;
         }
-    } else {
-        await attemptsRef.set({ count: 1, firstAttemptAt: now, lockedUntil: null });
-        return false;
-    }
+    });
 }
 
 async function clearClaimDailyAttempts(db, employeeId) {
@@ -926,11 +1332,134 @@ exports.employeeLogin = secureOnCall(async (request) => {
     }
 });
 
+const verifyEmployeeIdentityForReset = async (db, rawEmployeeId, verificationDetails) => {
+    const trimmedId = String(rawEmployeeId || '').trim().toUpperCase();
+    const { name, mobile, aadhar, dob } = verificationDetails || {};
+    if (!trimmedId || !name || !mobile || !aadhar || !dob) {
+        throw new functions.https.HttpsError('invalid-argument', 'Missing verification details.');
+    }
+
+    const isLocked = await checkAndIncrementFailedAttempts(db, `reset_${trimmedId}`);
+    if (isLocked) {
+        throw new functions.https.HttpsError('resource-exhausted', 'Too many failed attempts. Try again in 1 hour.');
+    }
+
+    let empSnapshot = await db.collection('employees').where('employeeId', '==', trimmedId).limit(1).get();
+    let empDoc = !empSnapshot.empty ? empSnapshot.docs[0] : null;
+
+    if (!empDoc) {
+        empSnapshot = await db.collection('onboarding_submissions').where('employeeId', '==', trimmedId).limit(1).get();
+        empDoc = !empSnapshot.empty ? empSnapshot.docs[0] : null;
+    }
+
+    if (!empDoc) {
+        console.warn(`[RESET] No record found for ${trimmedId}`);
+        throw new functions.https.HttpsError('permission-denied', 'Verification failed: invalid credentials or ID');
+    }
+
+    const empRef = empDoc.ref;
+    const empData = empDoc.data();
+    const statusLower = String(empData.status || '').toLowerCase().trim();
+
+    if (empData.isActive === false || empData.isDisabled === true || empData.isRelieved === true || empData.isBlocked === true || statusLower === 'relieved' || statusLower === 'terminated' || statusLower === 'rejected' || !!empData.deletedAt) {
+        console.warn(`[RESET] Blocked password reset for inactive/relieved employee ${trimmedId}`);
+        throw new functions.https.HttpsError('permission-denied', 'This account is disabled or inactive. Relieved employees cannot reset passwords.');
+    }
+
+    const profileData = empData.profileData || empData.formData || {};
+    const storedData = empData.data || empData.formData || {};
+
+    const NAME_FIELD = '7debf274-baee-4bac-a137-4b4b46719874';
+    const MOBILE_FIELD = 'eb3617dc-9f1d-475d-a2db-005b6bc2500c';
+    const DOB_FIELD = '6e570a01-14e0-4e18-b112-97ddc51d0778';
+    const AADHAR_FIELD = '18855ee9-0d66-41d6-988b-128b776a8c5b';
+
+    const normStr = (s) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+    const normDigits = (s) => String(s || '').replace(/\D/g, '');
+    const normDate = (s) => {
+        if (!s) return '';
+        const clean = String(s).trim().replace(/[\/\.]/g, '-');
+        const parts = clean.split('-');
+        if (parts.length === 3) {
+            if (parts[0].length === 4) {
+                return `${parts[0]}-${parts[1].padStart(2, '0')}-${parts[2].padStart(2, '0')}`;
+            } else if (parts[2].length === 4) {
+                return `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
+            }
+        }
+        return clean;
+    };
+
+    const inputName = normStr(name);
+    const inputMobile = normDigits(mobile).slice(-10);
+    const inputAadhar = normDigits(aadhar);
+    const inputDob = normDate(dob);
+
+    const candidateNames = [
+        empData.applicantName, empData.name, empData.fullName,
+        profileData[NAME_FIELD], storedData[NAME_FIELD],
+        profileData['name'], profileData['applicantName'], profileData['fullName'],
+        storedData['name'], storedData['applicantName'], storedData['fullName']
+    ];
+
+    const candidateMobiles = [
+        empData.mobile, empData.phoneNumber, empData.phone, empData.contactNumber,
+        profileData[MOBILE_FIELD], storedData[MOBILE_FIELD],
+        profileData.personalDetails?.phoneNumber, profileData.personalDetails?.mobile,
+        storedData.personalDetails?.phoneNumber, storedData.personalDetails?.mobile,
+        profileData['mobile'], profileData['phoneNumber'], profileData['phone'], profileData['Contact Number'],
+        storedData['mobile'], storedData['phoneNumber'], storedData['phone'], storedData['Contact Number']
+    ];
+
+    const candidateAadhars = [
+        empData.aadhar, empData.aadhaar, empData.aadharNumber, empData.aadhaarNumber,
+        profileData[AADHAR_FIELD], storedData[AADHAR_FIELD],
+        profileData.personalDetails?.aadharNumber, profileData.personalDetails?.aadhaarNumber,
+        storedData.personalDetails?.aadharNumber, storedData.personalDetails?.aadhaarNumber,
+        profileData['aadhar'], profileData['aadhaar'], profileData['aadharNumber'], profileData['aadhaarNumber'], profileData['Aadhar Card No'],
+        storedData['aadhar'], storedData['aadhaar'], storedData['aadharNumber'], storedData['aadhaarNumber'], storedData['Aadhar Card No']
+    ];
+
+    const candidateDobs = [
+        empData.dob, empData.dateOfBirth,
+        profileData[DOB_FIELD], storedData[DOB_FIELD],
+        profileData.personalDetails?.dob, profileData.personalDetails?.dateOfBirth,
+        storedData.personalDetails?.dob, storedData.personalDetails?.dateOfBirth,
+        profileData['dob'], profileData['dateOfBirth'], profileData['Date of Birth'],
+        storedData['dob'], storedData['dateOfBirth'], storedData['Date of Birth']
+    ];
+
+    // Require full 12-digit Aadhaar and exact normalized match on explicit fields (UDF-AUD-52, UDF-AUD-223)
+    const matchName = candidateNames.some(c => c && normStr(c) === inputName);
+    const matchMobile = inputMobile.length >= 10 && candidateMobiles.some(c => c && normDigits(c).slice(-10) === inputMobile);
+    const matchAadhar = inputAadhar.length === 12 && candidateAadhars.some(c => c && normDigits(c) === inputAadhar);
+    const matchDob = inputDob.length >= 8 && candidateDobs.some(c => c && normDate(c) === inputDob);
+
+    if (!matchName || !matchMobile || !matchDob || !matchAadhar) {
+        console.warn(`[RESET] Verification mismatch for ${trimmedId}. Name: ${matchName}, Mobile: ${matchMobile}, DOB: ${matchDob}, Aadhar: ${matchAadhar}`);
+        throw new functions.https.HttpsError('permission-denied', 'Verification failed: invalid credentials or ID');
+    }
+
+    return { trimmedId, empRef, empData };
+};
+
+// 1a. Pre-verify employee identity during Step 2 of Forgot Password flow (UDF-AUD-52)
+exports.verifyEmployeeResetDetails = secureOnCall(async (request) => {
+    const db = admin.firestore();
+    const cleanIp = resolveClientIp(request);
+    const rl = await checkDistributedRateLimit(db, `forgot_verify_${cleanIp}`, 10, 60 * 1000);
+    if (!rl.allowed) {
+        throw new functions.https.HttpsError('resource-exhausted', 'Too many verification attempts. Please wait a minute.');
+    }
+
+    const { employeeId, verificationDetails } = request.data || {};
+    await verifyEmployeeIdentityForReset(db, employeeId, verificationDetails);
+    return { verified: true };
+});
+
 // 1. Verify and Reset Password (Forgot Password flow)
 exports.verifyAndResetEmployeePassword = secureOnCall(async (request) => {
-    let { employeeId, verificationDetails, newPassword } = request.data;
-    
-    // Normalize Employee ID to uppercase for case-insensitive lookup
+    let { employeeId, verificationDetails, newPassword } = request.data || {};
     if (employeeId) {
         employeeId = employeeId.trim().toUpperCase();
     }
@@ -938,133 +1467,19 @@ exports.verifyAndResetEmployeePassword = secureOnCall(async (request) => {
     if (!employeeId || !verificationDetails || !newPassword) {
         throw new functions.https.HttpsError('invalid-argument', 'Missing required fields');
     }
-
-    const { name, mobile, aadhar, dob } = verificationDetails;
-    if (!name || !mobile || !aadhar || !dob) {
-        throw new functions.https.HttpsError('invalid-argument', 'Missing verification details');
+    if (typeof newPassword !== 'string' || newPassword.length < 6 || newPassword.length > 72) {
+        throw new functions.https.HttpsError('invalid-argument', 'New password must be between 6 and 72 characters.');
     }
 
     try {
         const db = admin.firestore();
+        await assertPortalWritable(db, false);
         console.log(`[RESET] Attempt for ID: "${employeeId}"`);
 
-        // SECURITY: Rate-limit verification attempts
-        const isLocked = await checkAndIncrementFailedAttempts(db, `reset_${employeeId}`);
-        if (isLocked) {
-            throw new functions.https.HttpsError('resource-exhausted', 'Too many failed attempts. Try again in 1 hour.');
-        }
-
-        let empSnapshot = await db.collection('employees').where('employeeId', '==', employeeId).limit(1).get();
-        let empDoc = !empSnapshot.empty ? empSnapshot.docs[0] : null;
-
-        if (!empDoc) {
-            // Check onboarding_submissions as well
-            empSnapshot = await db.collection('onboarding_submissions').where('employeeId', '==', employeeId).limit(1).get();
-            empDoc = !empSnapshot.empty ? empSnapshot.docs[0] : null;
-        }
-
-        if (!empDoc) {
-            console.warn(`[RESET] No record found for ${employeeId}`);
-            throw new functions.https.HttpsError('permission-denied', 'Verification failed: invalid credentials or ID');
-        }
-
-        const empRef = empDoc.ref;
-        const empData = empDoc.data();
-
-        if (empData.isActive === false || empData.isDisabled === true || empData.isRelieved === true || empData.isBlocked === true || empData.status === 'relieved' || empData.status === 'terminated' || empData.status === 'rejected' || !!empData.deletedAt) {
-            console.warn(`[RESET] Blocked password reset for inactive/relieved employee ${employeeId}`);
-            throw new functions.https.HttpsError('permission-denied', 'This account is disabled or inactive. Relieved employees cannot reset passwords.');
-        }
-
-        const profileData = empData.profileData || empData.formData || {};
-        const storedData = empData.data || empData.formData || {};
-
-        const NAME_FIELD = '7debf274-baee-4bac-a137-4b4b46719874';
-        const MOBILE_FIELD = 'eb3617dc-9f1d-475d-a2db-005b6bc2500c';
-        const DOB_FIELD = '6e570a01-14e0-4e18-b112-97ddc51d0778';
-        const AADHAR_FIELD = '18855ee9-0d66-41d6-988b-128b776a8c5b';
-
-        // Normalization helpers
-        const normStr = (s) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
-        const normDigits = (s) => String(s || '').replace(/\D/g, '');
-        const normDate = (s) => {
-            if (!s) return '';
-            const clean = String(s).trim().replace(/[\/\.]/g, '-');
-            const parts = clean.split('-');
-            if (parts.length === 3) {
-                if (parts[0].length === 4) {
-                    return `${parts[0]}-${parts[1].padStart(2, '0')}-${parts[2].padStart(2, '0')}`;
-                } else if (parts[2].length === 4) {
-                    return `${parts[2]}-${parts[1].padStart(2, '0')}-${parts[0].padStart(2, '0')}`;
-                }
-            }
-            return clean;
-        };
-
-        const inputName = normStr(name);
-        const inputMobile = normDigits(mobile).slice(-10);
-        const inputAadhar = normDigits(aadhar);
-        const inputDob = normDate(dob);
-
-        // Candidate collections
-        const candidateNames = [
-            empData.applicantName, empData.name, empData.fullName,
-            profileData[NAME_FIELD], storedData[NAME_FIELD],
-            profileData['name'], profileData['applicantName'], profileData['fullName'],
-            storedData['name'], storedData['applicantName'], storedData['fullName']
-        ];
-
-        const candidateMobiles = [
-            empData.mobile, empData.phoneNumber, empData.phone,
-            profileData[MOBILE_FIELD], storedData[MOBILE_FIELD],
-            profileData['mobile'], profileData['phoneNumber'], profileData['phone'],
-            storedData['mobile'], storedData['phoneNumber'], storedData['phone']
-        ];
-
-        const candidateAadhars = [
-            empData.aadhar, empData.aadhaar, empData.aadharNumber, empData.aadhaarNumber,
-            profileData[AADHAR_FIELD], storedData[AADHAR_FIELD],
-            profileData['aadhar'], profileData['aadhaar'], profileData['aadharNumber'], profileData['aadhaarNumber'],
-            storedData['aadhar'], storedData['aadhaar'], storedData['aadharNumber'], storedData['aadhaarNumber']
-        ];
-
-        const candidateDobs = [
-            empData.dob, empData.dateOfBirth,
-            profileData[DOB_FIELD], storedData[DOB_FIELD],
-            profileData['dob'], profileData['dateOfBirth'],
-            storedData['dob'], storedData['dateOfBirth']
-        ];
-
-        const matchName = candidateNames.some(c => c && normStr(c) === inputName);
-        const matchMobile = candidateMobiles.some(c => c && normDigits(c).slice(-10) === inputMobile) ||
-            (inputMobile.length >= 10 && (
-                Object.values(profileData).some(val => typeof val === 'string' && normDigits(val).slice(-10) === inputMobile) ||
-                Object.values(storedData).some(val => typeof val === 'string' && normDigits(val).slice(-10) === inputMobile)
-            ));
-        // Support both last 4 digits and full 12 digits for Aadhaar verification (UDF-AUD-52)
-        const matchAadhar = candidateAadhars.some(c => {
-            if (!c) return false;
-            const digits = normDigits(c);
-            return digits === inputAadhar || (inputAadhar.length === 4 && digits.endsWith(inputAadhar));
-        }) || (
-            (inputAadhar.length === 4 || inputAadhar.length >= 12) && (
-                Object.values(profileData).some(val => typeof val === 'string' && (normDigits(val) === inputAadhar || (inputAadhar.length === 4 && normDigits(val).endsWith(inputAadhar)))) ||
-                Object.values(storedData).some(val => typeof val === 'string' && (normDigits(val) === inputAadhar || (inputAadhar.length === 4 && normDigits(val).endsWith(inputAadhar))))
-            )
-        );
-        const matchDob = candidateDobs.some(c => c && normDate(c) === inputDob) ||
-            (inputDob.length >= 8 && (
-                Object.values(profileData).some(val => typeof val === 'string' && normDate(val) === inputDob) ||
-                Object.values(storedData).some(val => typeof val === 'string' && normDate(val) === inputDob)
-            ));
-
-        if (!matchName || !matchMobile || !matchDob || !matchAadhar) {
-            console.warn(`[RESET] Verification mismatch for ${employeeId}. Name: ${matchName}, Mobile: ${matchMobile}, DOB: ${matchDob}, Aadhar: ${matchAadhar}`);
-            throw new functions.https.HttpsError('permission-denied', 'Verification failed: invalid credentials or ID');
-        }
+        const { trimmedId, empRef, empData } = await verifyEmployeeIdentityForReset(db, employeeId, verificationDetails);
 
         // SUCCESS: Clear rate limit counter and hash password with bcrypt
-        await clearFailedAttempts(db, `reset_${employeeId}`);
+        await clearFailedAttempts(db, `reset_${trimmedId}`);
         const passwordHash = await hashPassword(newPassword);
         const updatePayload = {
             passwordHash: passwordHash,
@@ -1077,7 +1492,7 @@ exports.verifyAndResetEmployeePassword = secureOnCall(async (request) => {
 
         // Update all related onboarding_submissions documents to prevent dual-collection desynchronization
         const subSnaps = await db.collection('onboarding_submissions')
-            .where('employeeId', '==', employeeId).get();
+            .where('employeeId', '==', trimmedId).get();
         subSnaps.docs.forEach(d => batch.update(d.ref, updatePayload));
 
         if (empRef.id) {
@@ -1147,25 +1562,37 @@ exports.changeEmployeePassword = secureOnCall(async (request) => {
             throw new functions.https.HttpsError('not-found', 'Employee not found');
         }
 
-        if (empData.isDisabled === true || empData.isActive === false || empData.status === 'relieved' || empData.status === 'terminated') {
-            throw new functions.https.HttpsError('permission-denied', 'Account is disabled. Password change rejected.');
+        const empStatusLower = String(empData.status || '').toLowerCase().trim();
+        if (
+            empData.isDisabled === true ||
+            empData.isActive === false ||
+            empData.isRelieved === true ||
+            empStatusLower === 'relieved' ||
+            empStatusLower === 'terminated'
+        ) {
+            throw new functions.https.HttpsError('permission-denied', 'Account is disabled or relieved. Password change rejected.');
         }
 
-        // SECURITY: Verify caller owns this employee profile (supports Google UID, portal ID, doc ID)
+        await assertPortalWritable(db, false);
+
+        // SECURITY: Verify caller owns this employee profile with verified email check (UDF-AUD-324)
         const callerUid = request.auth.uid;
-        const callerEmail = (request.auth.token && request.auth.token.email ? request.auth.token.email : '').toLowerCase().trim();
+        const emailVerified = request.auth.token?.email_verified === true;
+        const callerEmail = (emailVerified && request.auth.token?.email) ? request.auth.token.email.toLowerCase().trim() : '';
         const isOwner = empData.uid === callerUid ||
             empData.linkedUid === callerUid ||
             empData.googleUid === callerUid ||
             empData.portalId === callerUid ||
+            empData.employeeId === callerUid ||
             docRef.id === callerUid ||
             (callerEmail && empData.linkedGoogleEmail && empData.linkedGoogleEmail.toLowerCase().trim() === callerEmail);
         if (!isOwner) {
             throw new functions.https.HttpsError('permission-denied', 'You do not have permission to change this password.');
         }
 
-        const isLocked = await checkAndIncrementFailedAttempts(db, `pwchange_${callerUid}`);
-        if (isLocked) {
+        const attemptKey = `pwchange_${callerUid}_${employeeId}`;
+        const existingAttemptSnap = await db.collection('_auth_attempts').doc(attemptKey).get();
+        if (existingAttemptSnap.exists && existingAttemptSnap.data()?.lockedUntil > Date.now()) {
             throw new functions.https.HttpsError('resource-exhausted', 'Too many failed attempts. Try again in 1 hour.');
         }
 
@@ -1174,13 +1601,15 @@ exports.changeEmployeePassword = secureOnCall(async (request) => {
         if (empData.passwordHash) {
             isVerified = await verifyPassword(currentPassword, empData.passwordHash);
         }
-        // NOTE: mockPassword plain-text fallback has been removed for security.
-        // All employees must use their hashed password or go through reset flow.
 
         if (!isVerified) {
+            const lockedNow = await checkAndIncrementFailedAttempts(db, attemptKey);
+            if (lockedNow) {
+                throw new functions.https.HttpsError('resource-exhausted', 'Too many failed attempts. Try again in 1 hour.');
+            }
             throw new functions.https.HttpsError('permission-denied', 'Incorrect current password');
         }
-        await clearFailedAttempts(db, `pwchange_${callerUid}`).catch(() => {});
+        await clearFailedAttempts(db, attemptKey);
 
         // Hash new password with bcrypt and remove legacy plain-text password
         const newHash = await hashPassword(newPassword);
@@ -1215,36 +1644,35 @@ exports.changeEmployeePassword = secureOnCall(async (request) => {
     }
 });
 
-// 3. Link Google Account
+// 3. Link Google Account — requires authenticated owner + verified Google idToken + no existing conflicting link (UDF-AUD-03 / UDF-AUD-195)
 exports.linkEmployeeGoogleAccount = secureOnCall(async (request) => {
-    let { employeeId, currentPassword, googleUid, email, idToken } = request.data || {};
-    
-    // Normalize Employee ID to uppercase for case-insensitive lookup
+    if (!request.auth || request.auth.token?.firebase?.sign_in_provider === 'anonymous' || request.auth.token?.provider_id === 'anonymous') {
+        throw new functions.https.HttpsError('unauthenticated', 'Must be authenticated with your employee session to link Google.');
+    }
+
+    let { employeeId, currentPassword, idToken } = request.data || {};
     if (employeeId) {
-        employeeId = employeeId.trim().toUpperCase();
+        employeeId = String(employeeId).trim().toUpperCase();
     }
 
-    // Verify Google ID Token cryptographically
-    if (!idToken && (!request.auth || !request.auth.uid)) {
-        throw new functions.https.HttpsError('unauthenticated', 'Google authentication token is required');
-    }
-    if (idToken) {
-        try {
-            const decodedToken = await admin.auth().verifyIdToken(idToken);
-            googleUid = decodedToken.uid;
-            email = decodedToken.email || email;
-        } catch (tokErr) {
-            console.error('Failed to verify Google ID token:', tokErr);
-            throw new functions.https.HttpsError('unauthenticated', 'Invalid Google authentication token');
-        }
-    } else if (request.auth && request.auth.uid) {
-        googleUid = request.auth.uid;
-        if (request.auth.token && request.auth.token.email) {
-            email = request.auth.token.email;
-        }
+    if (!idToken) {
+        throw new functions.https.HttpsError('unauthenticated', 'Google authentication idToken is required.');
     }
 
-    console.log('linkEmployeeGoogleAccount called with:', { employeeId, googleUid, email, hasPassword: !!currentPassword });
+    let googleUid = '';
+    let email = '';
+    try {
+        const decodedToken = await admin.auth().verifyIdToken(idToken);
+        if (decodedToken.email_verified !== true || !decodedToken.email) {
+            throw new functions.https.HttpsError('permission-denied', 'Google account email must be verified.');
+        }
+        googleUid = decodedToken.uid;
+        email = decodedToken.email;
+    } catch (tokErr) {
+        if (tokErr instanceof functions.https.HttpsError) throw tokErr;
+        console.error('Failed to verify Google ID token:', tokErr);
+        throw new functions.https.HttpsError('unauthenticated', 'Invalid Google authentication token');
+    }
 
     if (!employeeId || !currentPassword || !googleUid || !email) {
         throw new functions.https.HttpsError('invalid-argument', 'Missing required fields');
@@ -1252,11 +1680,81 @@ exports.linkEmployeeGoogleAccount = secureOnCall(async (request) => {
 
     try {
         const db = admin.firestore();
-
-        // 1. Enforce Global Uniqueness for the Google Account
+        await assertPortalWritable(db, false);
+        const callerUid = request.auth.uid;
         const normalizedGoogleEmail = email.toLowerCase().trim();
-        
-        // Check if this Google account belongs to Staff or Admin
+        const rateKey = `emp_auth_${employeeId}`;
+
+        const preAttempt = await db.collection('_auth_attempts').doc(rateKey).get();
+        if (preAttempt.exists && preAttempt.data()?.lockedUntil > Date.now()) {
+            throw new functions.https.HttpsError('resource-exhausted', 'Too many failed attempts. Try again in 1 hour.');
+        }
+
+        // Resolve target employee and verify caller ownership FIRST (UDF-AUD-195)
+        let targetDoc = null;
+        let collectionName = null;
+        const empSnap = await db.collection('employees').where('employeeId', '==', employeeId).limit(1).get();
+        if (!empSnap.empty) {
+            targetDoc = empSnap.docs[0];
+            collectionName = 'employees';
+        } else {
+            const subSnap = await db.collection('onboarding_submissions').where('employeeId', '==', employeeId).limit(1).get();
+            if (!subSnap.empty) {
+                targetDoc = subSnap.docs[0];
+                collectionName = 'onboarding_submissions';
+            }
+        }
+
+        if (!targetDoc) {
+            throw new functions.https.HttpsError('not-found', 'Employee not found');
+        }
+
+        const targetData = targetDoc.data() || {};
+        const docId = targetDoc.id;
+        const statusLower = String(targetData.status || '').toLowerCase().trim();
+        if (targetData.isDisabled === true || targetData.isActive === false || targetData.isRelieved === true || statusLower === 'relieved' || statusLower === 'terminated') {
+            throw new functions.https.HttpsError('permission-denied', 'Account is disabled or relieved.');
+        }
+
+        const isCallerOwner = targetData.uid === callerUid ||
+            targetData.linkedUid === callerUid ||
+            targetData.googleUid === callerUid ||
+            targetData.portalId === callerUid ||
+            targetData.employeeId === callerUid ||
+            docId === callerUid ||
+            request.auth.token?.employeeId === employeeId ||
+            request.auth.token?.portalId === employeeId;
+        if (!isCallerOwner) {
+            throw new functions.https.HttpsError('permission-denied', 'You can only link a Google account to your own verified profile.');
+        }
+
+        // Prevent overwriting an already-linked different Google account (UDF-AUD-195)
+        const existingLinkedEmail = String(targetData.linkedGoogleEmail || '').toLowerCase().trim();
+        const existingLinkedUid = (targetData.linkedUid && targetData.linkedUid !== 'none') ? String(targetData.linkedUid) : '';
+        const existingGoogleUid = targetData.googleUid ? String(targetData.googleUid) : '';
+        if (
+            (existingLinkedEmail && existingLinkedEmail !== normalizedGoogleEmail) ||
+            (existingLinkedUid && existingLinkedUid !== googleUid) ||
+            (existingGoogleUid && existingGoogleUid !== googleUid)
+        ) {
+            throw new functions.https.HttpsError('failed-precondition', 'This profile is already linked to a different Google account. Please contact your administrator to unlink it first.');
+        }
+
+        // Verify password against shared lockout bucket
+        let isVerified = false;
+        if (targetData.passwordHash) {
+            isVerified = await verifyPassword(currentPassword, targetData.passwordHash);
+        }
+        if (!isVerified) {
+            const lockedNow = await checkAndIncrementFailedAttempts(db, rateKey);
+            if (lockedNow) {
+                throw new functions.https.HttpsError('resource-exhausted', 'Too many failed attempts. Try again in 1 hour.');
+            }
+            throw new functions.https.HttpsError('permission-denied', 'Incorrect password');
+        }
+        await clearFailedAttempts(db, rateKey);
+
+        // Enforce Global Uniqueness for the Google Account
         const staffDocs = await Promise.all([
             db.collection('users').doc(googleUid).get(),
             db.collection('staff').doc(googleUid).get(),
@@ -1266,16 +1764,11 @@ exports.linkEmployeeGoogleAccount = secureOnCall(async (request) => {
             db.collection('staff_accounts').where('email', '==', normalizedGoogleEmail).get()
         ]);
 
-        const isStaffConflict = staffDocs.some(docOrSnap => {
-            if (docOrSnap.docs) return !docOrSnap.empty; // QuerySnapshot
-            return docOrSnap.exists;     // DocumentSnapshot
-        });
-
+        const isStaffConflict = staffDocs.some(docOrSnap => docOrSnap.docs ? !docOrSnap.empty : docOrSnap.exists);
         if (isStaffConflict) {
             throw new functions.https.HttpsError('already-exists', 'This Google account is already registered in our system. Please contact your administrator.');
         }
 
-        // Check if it belongs to another Employee
         const empChecks = await Promise.all([
             db.collection('employees').where('uid', '==', googleUid).get(),
             db.collection('employees').where('linkedUid', '==', googleUid).get(),
@@ -1296,47 +1789,6 @@ exports.linkEmployeeGoogleAccount = secureOnCall(async (request) => {
             }
         }
 
-        let isVerified = false;
-        let collectionName = null;
-        let docId = null;
-
-        // BUG-A56-03: Check master employees collection first
-        const empSnap = await db.collection('employees')
-            .where('employeeId', '==', employeeId).limit(1).get();
-        if (!empSnap.empty) {
-            const empData = empSnap.docs[0].data();
-            collectionName = 'employees';
-            docId = empSnap.docs[0].id;
-            if (empData.passwordHash) {
-                isVerified = await verifyPassword(currentPassword, empData.passwordHash);
-            }
-        }
-
-        // Fallback: check onboarding_submissions
-        if (!isVerified) {
-            const subSnap = await db.collection('onboarding_submissions')
-                .where('employeeId', '==', employeeId)
-                .limit(1)
-                .get();
-
-            if (!subSnap.empty) {
-                const subData = subSnap.docs[0].data();
-                collectionName = 'onboarding_submissions';
-                docId = subSnap.docs[0].id;
-                if (subData.passwordHash) {
-                    isVerified = await verifyPassword(currentPassword, subData.passwordHash);
-                }
-            }
-        }
-
-        if (!collectionName) {
-            throw new functions.https.HttpsError('not-found', 'Employee not found');
-        }
-
-        if (!isVerified) {
-            throw new functions.https.HttpsError('permission-denied', 'Incorrect password');
-        }
-
         // Link Google UID across both collections (preserves primary uid and passwordHash)
         const linkPayload = {
             linkedUid: googleUid,
@@ -1348,10 +1800,9 @@ exports.linkEmployeeGoogleAccount = secureOnCall(async (request) => {
         const batch = db.batch();
         batch.update(db.collection(collectionName).doc(docId), linkPayload);
 
-        const cleanId = employeeId.trim().toUpperCase();
         const [allSubs, allEmps] = await Promise.all([
-            db.collection('onboarding_submissions').where('employeeId', '==', cleanId).get(),
-            db.collection('employees').where('employeeId', '==', cleanId).get()
+            db.collection('onboarding_submissions').where('employeeId', '==', employeeId).get(),
+            db.collection('employees').where('employeeId', '==', employeeId).get()
         ]);
         allSubs.docs.forEach(d => batch.update(d.ref, linkPayload));
         allEmps.docs.forEach(d => batch.update(d.ref, linkPayload));
@@ -1366,13 +1817,16 @@ exports.linkEmployeeGoogleAccount = secureOnCall(async (request) => {
     }
 });
 
-// 4. Verify Password (e.g. before showing Google popup)
+// 4. Verify Password (e.g. before showing Google popup) — requires authenticated owner + unified rate limit (UDF-AUD-193)
 exports.verifyEmployeePassword = secureOnCall(async (request) => {
-    let { employeeId, password } = request.data;
-    
-    // Normalize Employee ID to uppercase for case-insensitive lookup
+    if (!request.auth || request.auth.token?.firebase?.sign_in_provider === 'anonymous' || request.auth.token?.provider_id === 'anonymous') {
+        throw new functions.https.HttpsError('unauthenticated', 'Must be signed in to verify employee password.');
+    }
+
+    let { employeeId, password } = request.data || {};
+
     if (employeeId) {
-        employeeId = employeeId.trim().toUpperCase();
+        employeeId = String(employeeId).trim().toUpperCase();
     }
 
     if (!employeeId || !password) {
@@ -1381,25 +1835,27 @@ exports.verifyEmployeePassword = secureOnCall(async (request) => {
 
     try {
         const db = admin.firestore();
+        const callerUid = request.auth.uid;
+        const rateKey = `emp_auth_${employeeId}`;
 
-        // Rate-limit password verification attempts
-        const isLocked = await checkAndIncrementFailedAttempts(db, `verify_${employeeId}`);
-        if (isLocked) {
+        const preSnap = await db.collection('_auth_attempts').doc(rateKey).get();
+        if (preSnap.exists && preSnap.data()?.lockedUntil > Date.now()) {
             throw new functions.https.HttpsError('resource-exhausted', 'Too many failed attempts. Try again in 1 hour.');
         }
 
-        // Check both collections
         let empData = null;
+        let empDocId = null;
 
-        // BUG-A56-03: Check master employees collection first
         const empSnap = await db.collection('employees')
             .where('employeeId', '==', employeeId).limit(1).get();
         if (!empSnap.empty) {
+            empDocId = empSnap.docs[0].id;
             empData = empSnap.docs[0].data();
         } else {
             const subSnap = await db.collection('onboarding_submissions')
                 .where('employeeId', '==', employeeId).limit(1).get();
             if (!subSnap.empty) {
+                empDocId = subSnap.docs[0].id;
                 empData = subSnap.docs[0].data();
             }
         }
@@ -1408,17 +1864,37 @@ exports.verifyEmployeePassword = secureOnCall(async (request) => {
             throw new functions.https.HttpsError('not-found', 'Employee not found');
         }
 
+        const isOwner = empData.uid === callerUid ||
+            empData.linkedUid === callerUid ||
+            empData.googleUid === callerUid ||
+            empData.portalId === callerUid ||
+            empData.employeeId === callerUid ||
+            empDocId === callerUid ||
+            request.auth.token?.employeeId === employeeId ||
+            request.auth.token?.portalId === employeeId;
+        if (!isOwner) {
+            throw new functions.https.HttpsError('permission-denied', 'You can only verify your own account password.');
+        }
+
+        const statusLower = String(empData.status || '').toLowerCase().trim();
+        if (empData.isDisabled === true || empData.isActive === false || empData.isRelieved === true || statusLower === 'relieved' || statusLower === 'terminated') {
+            throw new functions.https.HttpsError('permission-denied', 'Account is disabled or relieved.');
+        }
+
         let isVerified = false;
         if (empData.passwordHash) {
             isVerified = await verifyPassword(password, empData.passwordHash);
         }
 
         if (!isVerified) {
+            const isLocked = await checkAndIncrementFailedAttempts(db, rateKey);
+            if (isLocked) {
+                throw new functions.https.HttpsError('resource-exhausted', 'Too many failed attempts. Try again in 1 hour.');
+            }
             throw new functions.https.HttpsError('permission-denied', 'Incorrect password');
         }
 
-        // Clear failed attempts counter on successful verification
-        await clearFailedAttempts(db, `verify_${employeeId}`);
+        await clearFailedAttempts(db, rateKey);
 
         return { success: true };
     } catch (error) {
@@ -1428,72 +1904,78 @@ exports.verifyEmployeePassword = secureOnCall(async (request) => {
     }
 });
 
-// 5. Unlink Google Account
+// 5. Unlink Google Account (Admin-only per UDF-AUD-03 constraint, with live Firestore permission & site scoping — UDF-AUD-194)
 exports.unlinkEmployeeGoogleAccount = secureOnCall(async (request) => {
-    // 1. Security Gate: Must be an authenticated Admin session (Google linking is locked and can only be changed/removed by an Admin)
     if (!request.auth || !request.auth.uid) {
         throw new functions.https.HttpsError('unauthenticated', 'You must be logged into an administrator account to unlink Google.');
     }
 
-    const isCallerAdmin = request.auth.token && (
-        request.auth.token.isSuperAdmin === true ||
-        request.auth.token.isAdmin === true ||
-        request.auth.token.role === 'admin' ||
-        request.auth.token.portal === 'admin' ||
-        request.auth.token.portalType === 'management'
-    );
-    if (!isCallerAdmin) {
-        throw new functions.https.HttpsError('permission-denied', 'Google link is locked. Once linked, only an Admin can change or remove a linked Google account.');
+    const db = admin.firestore();
+    const authz = await resolveStaffAuthz(db, request.auth.uid, request.auth.token || {}, { includeSupervisorSites: true });
+    await assertPortalWritable(db, authz.isSuperAdmin);
+
+    if (!authz.isSuperAdmin && !authz.permissions.includes('EMPLOYEES_MANAGE_SECURITY')) {
+        throw new functions.https.HttpsError('permission-denied', 'Missing permission EMPLOYEES_MANAGE_SECURITY to unlink an employee Google account.');
     }
 
-    let { employeeId, currentPassword } = request.data;
-    
-    if (employeeId) employeeId = employeeId.trim().toUpperCase();
+    let { employeeId, currentPassword } = request.data || {};
+    if (employeeId) employeeId = String(employeeId).trim().toUpperCase();
 
     if (!employeeId || !currentPassword) {
         throw new functions.https.HttpsError('invalid-argument', 'Missing required fields');
     }
 
     try {
-        const db = admin.firestore();
-
-        // Rate-limit password verification attempts to prevent brute-forcing
-        const isLocked = await checkAndIncrementFailedAttempts(db, `unlink_${employeeId}`);
-        if (isLocked) {
+        const rateKey = `emp_auth_${employeeId}`;
+        const preSnap = await db.collection('_auth_attempts').doc(rateKey).get();
+        if (preSnap.exists && preSnap.data()?.lockedUntil > Date.now()) {
             throw new functions.https.HttpsError('resource-exhausted', 'Too many failed attempts. Try again in 1 hour.');
         }
 
         let isVerified = false;
         let docRefs = [];
+        let targetSiteIds = new Set();
 
-        // BUG-A56-03: Check master employees collection first
-        const empSnap = await db.collection('employees')
-            .where('employeeId', '==', employeeId).limit(1).get();
+        const empSnap = await db.collection('employees').where('employeeId', '==', employeeId).limit(1).get();
         if (!empSnap.empty) {
             docRefs.push(empSnap.docs[0].ref);
-            const empData = empSnap.docs[0].data();
+            const empData = empSnap.docs[0].data() || {};
+            if (empData.currentSiteId) targetSiteIds.add(empData.currentSiteId);
+            if (empData.siteId) targetSiteIds.add(empData.siteId);
+            if (Array.isArray(empData.assignedSiteIds)) empData.assignedSiteIds.forEach(s => s && targetSiteIds.add(s));
             if (empData.passwordHash) {
                 isVerified = await verifyPassword(currentPassword, empData.passwordHash);
             }
         }
 
-        const subSnap = await db.collection('onboarding_submissions')
-            .where('employeeId', '==', employeeId).limit(1).get();
+        const subSnap = await db.collection('onboarding_submissions').where('employeeId', '==', employeeId).limit(1).get();
         if (!subSnap.empty) {
             docRefs.push(subSnap.docs[0].ref);
-            if (!isVerified) {
-                const subData = subSnap.docs[0].data();
-                if (subData.passwordHash) {
-                    isVerified = await verifyPassword(currentPassword, subData.passwordHash);
-                }
+            const subData = subSnap.docs[0].data() || {};
+            if (subData.siteId) targetSiteIds.add(subData.siteId);
+            if (!isVerified && subData.passwordHash) {
+                isVerified = await verifyPassword(currentPassword, subData.passwordHash);
             }
         }
 
         if (docRefs.length === 0) throw new functions.https.HttpsError('not-found', 'Employee not found');
-        if (!isVerified) throw new functions.https.HttpsError('permission-denied', 'Incorrect password');
 
-        // Clear failed attempts counter on successful verification
-        await clearFailedAttempts(db, `unlink_${employeeId}`);
+        assertStaffHasSiteAccess(
+            authz,
+            Array.from(targetSiteIds),
+            ['EMPLOYEES_VIEW_SCOPE_ALL', 'SUBMISSIONS_VIEW_SCOPE_ALL', 'MANAGE_ALL_SITES'],
+            'You do not have site management authority for this employee.'
+        );
+
+        if (!isVerified) {
+            const lockedNow = await checkAndIncrementFailedAttempts(db, rateKey);
+            if (lockedNow) {
+                throw new functions.https.HttpsError('resource-exhausted', 'Too many failed attempts. Try again in 1 hour.');
+            }
+            throw new functions.https.HttpsError('permission-denied', 'Incorrect password');
+        }
+
+        await clearFailedAttempts(db, rateKey);
 
         const prevUids = new Set();
         if (!empSnap.empty) { const d = empSnap.docs[0].data(); if (d.uid) prevUids.add(d.uid); if (d.linkedUid && d.linkedUid !== 'none') prevUids.add(d.linkedUid); if (d.googleUid) prevUids.add(d.googleUid); }
@@ -1647,13 +2129,17 @@ exports.selfLinkGoogleAccount = secureOnCall(async (request) => {
     let targetGoogleUid = request.data.googleUid;
     let targetEmail = request.data.email;
 
-    // Cryptographic verification of Google token signature
-    if (request.data.googleIdToken) {
+    // Cryptographic verification of Google token signature + verified email requirement (UDF-AUD-03)
+    if (request.data && request.data.googleIdToken) {
         try {
             const decodedToken = await admin.auth().verifyIdToken(request.data.googleIdToken);
+            if (decodedToken.email_verified !== true || !decodedToken.email) {
+                throw new functions.https.HttpsError('permission-denied', 'Google account email must be verified.');
+            }
             targetGoogleUid = decodedToken.uid;
             targetEmail = decodedToken.email;
         } catch (tokenErr) {
+            if (tokenErr instanceof functions.https.HttpsError) throw tokenErr;
             console.error('[selfLinkGoogleAccount] Token verification failed:', tokenErr);
             throw new functions.https.HttpsError('unauthenticated', 'Invalid Google token signature.');
         }
@@ -1661,7 +2147,7 @@ exports.selfLinkGoogleAccount = secureOnCall(async (request) => {
         throw new functions.https.HttpsError('unauthenticated', 'Google authentication token is required');
     }
 
-    const { employeeId } = request.data;
+    const { employeeId } = request.data || {};
     const googleUid = targetGoogleUid;
     const email = targetEmail;
     if (!employeeId || !googleUid || !email) {
@@ -1670,6 +2156,7 @@ exports.selfLinkGoogleAccount = secureOnCall(async (request) => {
 
     try {
         const db = admin.firestore();
+        await assertPortalWritable(db, false);
         const callerUid = request.auth.uid; // This is the Portal ID (their document key)
 
         // Find the employee record and verify ownership
@@ -1801,35 +2288,35 @@ exports.selfLinkGoogleAccount = secureOnCall(async (request) => {
     }
 });
 
-// 6. Admin Control Employee Auth
+// 6. Admin Control Employee Auth (Permission-gated via EMPLOYEES_MANAGE_SECURITY; site-scoped for non-SuperAdmins — UDF-AUD-82)
 exports.adminControlEmployeeAuth = secureOnCall(async (request) => {
     if (!request.auth) throw new functions.https.HttpsError('unauthenticated', 'Must be authenticated');
 
     const db = admin.firestore();
-    const [userSnap, staffSnap, staffAccSnap] = await Promise.all([
-        db.collection('users').doc(request.auth.uid).get(),
-        db.collection('staff').doc(request.auth.uid).get(),
-        db.collection('staff_accounts').doc(request.auth.uid).get()
-    ]);
-
-    // SECURITY: Ensure caller staff account is active and not disabled
-    const staffDoc = staffAccSnap.exists ? staffAccSnap.data() : (staffSnap.exists ? staffSnap.data() : (userSnap.exists ? userSnap.data() : null));
-    if (staffDoc && (staffDoc.isDisabled === true || staffDoc.isActive === false)) {
-        throw new functions.https.HttpsError('permission-denied', 'Account is disabled. Access denied.');
+    const authz = await resolveStaffAuthz(db, request.auth.uid, request.auth.token || {}, { includeSupervisorSites: true });
+    await assertPortalWritable(db, authz.isSuperAdmin);
+    if (!authz.isSuperAdmin && !authz.permissions.includes('EMPLOYEES_MANAGE_SECURITY')) {
+        throw new functions.https.HttpsError('permission-denied', 'Missing permission EMPLOYEES_MANAGE_SECURITY to manage employee credentials or auth providers.');
     }
 
-    // SECURITY: Only SuperAdmin can reset employee passwords or mutate auth providers
-    const isSuperAdmin = (userSnap.exists && userSnap.data().roleId === 'role-super-admin') ||
-                         (staffAccSnap.exists && staffAccSnap.data().roleId === 'role-super-admin') ||
-                         (staffSnap.exists && staffSnap.data().roleId === 'role-super-admin');
-
-    if (!isSuperAdmin) {
-        throw new functions.https.HttpsError('permission-denied', 'Only Super Administrators can perform employee credential resets or auth provider changes.');
-    }
-
-    let { employeeId, action, payload } = request.data;
-    if (employeeId) employeeId = employeeId.trim().toUpperCase();
+    let { employeeId, action, payload } = request.data || {};
+    if (employeeId) employeeId = String(employeeId).trim().toUpperCase();
     if (!employeeId || !action) throw new functions.https.HttpsError('invalid-argument', 'Missing employeeId or action');
+
+    const writeSecurityAudit = async (detailsText) => {
+        await db.collection('audit_logs').add({
+            action: `AUTH_${String(action).toUpperCase()}`,
+            actionType: 'SECURITY',
+            category: 'SECURITY',
+            targetModule: 'EMPLOYEES',
+            targetId: employeeId,
+            actorId: request.auth.uid,
+            actorName: authz.name || 'SuperAdmin',
+            actorEmail: authz.email || 'Admin',
+            details: detailsText,
+            timestamp: admin.firestore.FieldValue.serverTimestamp()
+        }).catch(() => {});
+    };
 
     try {
         let docRefs = [];
@@ -1840,6 +2327,34 @@ exports.adminControlEmployeeAuth = secureOnCall(async (request) => {
         if (!subSnap.empty) docRefs.push(subSnap.docs[0].ref);
 
         if (docRefs.length === 0) throw new functions.https.HttpsError('not-found', 'Employee not found');
+
+        const targetSiteIds = new Set();
+        if (!empSnap.empty) collectRecordSiteIds(empSnap.docs[0].data()).forEach(s => targetSiteIds.add(s));
+        if (!subSnap.empty) collectRecordSiteIds(subSnap.docs[0].data()).forEach(s => targetSiteIds.add(s));
+        assertStaffHasSiteAccess(
+            authz,
+            Array.from(targetSiteIds),
+            ['EMPLOYEES_VIEW_SCOPE_ALL', 'SUBMISSIONS_VIEW_SCOPE_ALL', 'MANAGE_ALL_SITES'],
+            'You do not have site management authority to modify security settings for this employee.'
+        );
+
+        const collectAuthUids = () => {
+            const uids = new Set();
+            if (!empSnap.empty) {
+                const d = empSnap.docs[0].data() || {};
+                if (d.uid) uids.add(d.uid);
+                if (d.linkedUid && d.linkedUid !== 'none') uids.add(d.linkedUid);
+                if (d.googleUid) uids.add(d.googleUid);
+            }
+            if (!subSnap.empty) {
+                const d = subSnap.docs[0].data() || {};
+                if (d.uid) uids.add(d.uid);
+                if (d.linkedUid && d.linkedUid !== 'none') uids.add(d.linkedUid);
+                if (d.googleUid) uids.add(d.googleUid);
+            }
+            docRefs.forEach(ref => { if (ref.id && ref.id.length > 20) uids.add(ref.id); });
+            return uids;
+        };
 
         if (action === 'reset_password') {
             const { newPassword } = payload || {};
@@ -1852,19 +2367,15 @@ exports.adminControlEmployeeAuth = secureOnCall(async (request) => {
                 authProvider: 'manual'
             };
             await Promise.all(docRefs.map(ref => ref.update(updates)));
-            const prevUids = new Set();
-            if (!empSnap.empty) { const d = empSnap.docs[0].data(); if (d.uid) prevUids.add(d.uid); if (d.linkedUid && d.linkedUid !== 'none') prevUids.add(d.linkedUid); }
-            if (!subSnap.empty) { const d = subSnap.docs[0].data(); if (d.uid) prevUids.add(d.uid); if (d.linkedUid && d.linkedUid !== 'none') prevUids.add(d.linkedUid); }
-            docRefs.forEach(ref => { if (ref.id && ref.id.length > 20) prevUids.add(ref.id); });
+            const prevUids = collectAuthUids();
             for (const oldUid of prevUids) {
                 await admin.auth().revokeRefreshTokens(oldUid).catch(() => {});
             }
+            await writeSecurityAudit(`Reset password and switched authProvider to manual for employee ${employeeId}.`);
             return { success: true };
-        } 
+        }
         else if (action === 'unlink_google') {
-            const prevUids = new Set();
-            if (!empSnap.empty) { const d = empSnap.docs[0].data(); if (d.uid) prevUids.add(d.uid); if (d.linkedUid && d.linkedUid !== 'none') prevUids.add(d.linkedUid); }
-            if (!subSnap.empty) { const d = subSnap.docs[0].data(); if (d.uid) prevUids.add(d.uid); if (d.linkedUid && d.linkedUid !== 'none') prevUids.add(d.linkedUid); }
+            const prevUids = collectAuthUids();
             const updates = {
                 uid: admin.firestore.FieldValue.delete(),
                 linkedUid: 'none',
@@ -1877,6 +2388,7 @@ exports.adminControlEmployeeAuth = secureOnCall(async (request) => {
                 await admin.auth().setCustomUserClaims(oldUid, {}).catch(() => {});
                 await admin.auth().revokeRefreshTokens(oldUid).catch(() => {});
             }
+            await writeSecurityAudit(`Unlinked Google account and revoked ${prevUids.size} session UID(s) for employee ${employeeId}.`);
             return { success: true };
         }
         else if (action === 'link_google_email') {
@@ -1885,25 +2397,38 @@ exports.adminControlEmployeeAuth = secureOnCall(async (request) => {
             const updates = {
                 linkedGoogleEmail: googleEmail.toLowerCase().trim(),
                 linkedUid: 'none',
+                googleUid: admin.firestore.FieldValue.delete(),
                 authProvider: 'google'
             };
             await Promise.all(docRefs.map(ref => ref.update(updates)));
+            await writeSecurityAudit(`Pre-authorized Google login email ${updates.linkedGoogleEmail} for employee ${employeeId}.`);
             return { success: true };
         }
         else if (action === 'set_auth_provider') {
             const { provider } = payload || {};
             if (provider !== 'manual' && provider !== 'google') throw new functions.https.HttpsError('invalid-argument', 'Invalid provider');
             await Promise.all(docRefs.map(ref => ref.update({ authProvider: provider })));
+            await writeSecurityAudit(`Changed authProvider to ${provider} for employee ${employeeId}.`);
             return { success: true };
         }
         else if (action === 'update_email') {
             const { email } = payload || {};
             if (!email) throw new functions.https.HttpsError('invalid-argument', 'Email is required');
-            const updates = { 
-                email: email.toLowerCase().trim(),
-                linkedGoogleEmail: email.toLowerCase().trim() 
+            const cleanEmail = String(email).toLowerCase().trim();
+            const prevUids = collectAuthUids();
+            const updates = {
+                email: cleanEmail,
+                linkedGoogleEmail: cleanEmail,
+                linkedUid: 'none',
+                googleUid: admin.firestore.FieldValue.delete(),
+                authProvider: 'manual'
             };
             await Promise.all(docRefs.map(ref => ref.update(updates)));
+            for (const oldUid of prevUids) {
+                await admin.auth().setCustomUserClaims(oldUid, {}).catch(() => {});
+                await admin.auth().revokeRefreshTokens(oldUid).catch(() => {});
+            }
+            await writeSecurityAudit(`Updated login email to ${cleanEmail}, cleared stale Google UID bindings, and revoked refresh tokens for employee ${employeeId}.`);
             return { success: true };
         }
         else if (action === 'reset_to_default') {
@@ -1962,13 +2487,11 @@ exports.adminControlEmployeeAuth = secureOnCall(async (request) => {
                 authProvider: 'manual'
             };
             await Promise.all(docRefs.map(ref => ref.update(updates)));
-            const prevUids = new Set();
-            if (!empSnap.empty) { const d = empSnap.docs[0].data(); if (d.uid) prevUids.add(d.uid); if (d.linkedUid && d.linkedUid !== 'none') prevUids.add(d.linkedUid); }
-            if (!subSnap.empty) { const d = subSnap.docs[0].data(); if (d.uid) prevUids.add(d.uid); if (d.linkedUid && d.linkedUid !== 'none') prevUids.add(d.linkedUid); }
-            docRefs.forEach(ref => { if (ref.id && ref.id.length > 20) prevUids.add(ref.id); });
+            const prevUids = collectAuthUids();
             for (const oldUid of prevUids) {
                 await admin.auth().revokeRefreshTokens(oldUid).catch(() => {});
             }
+            await writeSecurityAudit(`Reset password to system default for employee ${employeeId} and revoked active tokens.`);
             return { success: true, generatedPassword: tempPassword };
         }
         else {
@@ -1992,176 +2515,132 @@ exports.getSecureDocumentURL = secureOnCall(async (request) => {
         throw new functions.https.HttpsError('unauthenticated', 'You must be logged in to access secure documents.');
     }
 
-    const { storagePath } = request.data;
-    if (!storagePath) {
+    const { storagePath } = request.data || {};
+    if (!storagePath || typeof storagePath !== 'string') {
         throw new functions.https.HttpsError('invalid-argument', 'Missing storagePath parameter.');
+    }
+    const cleanStoragePath = storagePath.replace(/\\/g, '/').replace(/^\/+/, '').trim();
+    if (!cleanStoragePath || cleanStoragePath.includes('..') || cleanStoragePath.includes('\0')) {
+        throw new functions.https.HttpsError('invalid-argument', 'Invalid storage path.');
     }
 
     try {
         const db = admin.firestore();
         const uid = request.auth.uid;
-        
-        // 1. Check if caller is Admin or Staff
-        let isAdminOrStaff = false;
-        const [userSnap, staffSnap, staffAccSnap] = await Promise.all([
-            db.collection('users').doc(uid).get(),
-            db.collection('staff').doc(uid).get(),
-            db.collection('staff_accounts').doc(uid).get()
-        ]);
-        
-        const staffDoc = (staffAccSnap.exists ? staffAccSnap.data() : (staffSnap.exists ? staffSnap.data() : (userSnap.exists ? userSnap.data() : null)));
-        if (staffDoc) {
-            if (staffDoc.isDisabled === true || staffDoc.isActive === false || staffDoc.status === 'relieved' || staffDoc.status === 'terminated') {
-                throw new functions.https.HttpsError('permission-denied', 'This staff account is disabled. Access denied.');
-            }
-            isAdminOrStaff = true;
-        } else if (request.auth.token && request.auth.token.email && request.auth.token.email_verified) {
-            // Fallback: Check if user exists in staff collections by email (for legacy staff matched by email)
-            const email = request.auth.token.email;
-            const [usersByEmail, staffByEmail, staffAccByEmail] = await Promise.all([
-                db.collection('users').where('email', '==', email).limit(1).get(),
-                db.collection('staff').where('email', '==', email).limit(1).get(),
-                db.collection('staff_accounts').where('email', '==', email).limit(1).get()
-            ]);
-            const matchedDoc = (!staffAccByEmail.empty ? staffAccByEmail.docs[0] : (!staffByEmail.empty ? staffByEmail.docs[0] : (!usersByEmail.empty ? usersByEmail.docs[0] : null)));
-            if (matchedDoc) {
-                const sData = matchedDoc.data();
-                if (sData.isDisabled === true || sData.isActive === false || sData.status === 'relieved' || sData.status === 'terminated') {
-                    throw new functions.https.HttpsError('permission-denied', 'This staff account is disabled. Access denied.');
-                }
-                isAdminOrStaff = true;
-            }
-        }
+        const token = request.auth.token || {};
+        const verifiedEmail = (token.email_verified === true && token.email) ? token.email.toLowerCase().trim() : '';
 
-        // 2. Perform Authorization Checks based on path
+        const authz = await resolveStaffAuthz(db, uid, token, { allowEmployee: true, includeSupervisorSites: true });
+        const isAdminOrStaff = authz.isActiveStaff;
+        const isSuperAdminCaller = authz.isSuperAdmin ||
+            (isAdminOrStaff && (
+                authz.permissions.includes('EMPLOYEES_VIEW_SCOPE_ALL') ||
+                authz.permissions.includes('SUBMISSIONS_VIEW_SCOPE_ALL') ||
+                authz.permissions.includes('MANAGE_ALL_SITES') ||
+                authz.permissions.includes('MANAGE_SITES')
+            ));
+
+        const getDocSites = (d = {}) => Array.from(new Set([
+            d.currentSiteId,
+            d.siteId,
+            ...(Array.isArray(d.assignedSiteIds) ? d.assignedSiteIds : [])
+        ].filter(Boolean)));
+
         let isAuthorized = false;
 
-        // SEC-08: Enforce site scoping for staff; only SuperAdmin has global document view access
-        const isSuperAdminCaller = (request.auth.token && request.auth.token.isSuperAdmin) || 
-                                   (staffDoc && (staffDoc.roleId === 'role-super-admin' || staffDoc.type === 'Admin')) ||
-                                   (request.auth.token && request.auth.token.permissions && request.auth.token.permissions.includes('EMPLOYEES_VIEW_SCOPE_ALL'));
-
-        if (isAdminOrStaff && isSuperAdminCaller) {
+        if (cleanStoragePath.startsWith('public/')) {
+            isAuthorized = true;
+        } else if (isAdminOrStaff && isSuperAdminCaller) {
             isAuthorized = true;
         } else if (isAdminOrStaff) {
-            // Staff with restricted sites: verify target employee/document belongs to sitesManaged
-            const cleanStoragePath = storagePath.replace(/^\/+/, '');
-            const parts = cleanStoragePath.split('/');
-            const targetDocId = parts[1];
-            if (targetDocId) {
-                const [targetEmp, targetSub] = await Promise.all([
-                    db.collection('employees').doc(targetDocId).get(),
-                    db.collection('onboarding_submissions').doc(targetDocId).get()
-                ]);
-                const docData = (targetEmp.exists ? targetEmp.data() : (targetSub.exists ? targetSub.data() : null)) || {};
-                const docSite = docData.siteId || docData.currentSiteId || '';
-                const staffSites = (staffDoc && Array.isArray(staffDoc.sitesManaged)) ? staffDoc.sitesManaged : (request.auth.token?.sitesManaged || []);
-                if (docSite && staffSites.includes(docSite)) {
-                    isAuthorized = true;
-                } else if (!docSite) {
-                    isAuthorized = true; // Non-site-bound document
-                } else {
-                    console.warn(`[SECURITY] SEC-08 Blocked cross-site document access: Staff ${uid} attempted accessing site "${docSite}"`);
-                    throw new functions.https.HttpsError('permission-denied', 'You do not have permission to view documents from this site.');
-                }
-            } else {
+            // Live staff site scoping; fail closed when document/site cannot be verified (UDF-AUD-07 / UDF-AUD-224 / UDF-AUD-244)
+            if (cleanStoragePath.startsWith('site_assets/') || cleanStoragePath.startsWith('blog_assets/') || cleanStoragePath.startsWith('portal_assets/')) {
                 isAuthorized = true;
+            } else {
+                const parts = cleanStoragePath.split('/');
+                const targetDocId = parts[1];
+                if (targetDocId) {
+                    const [targetEmp, targetSub] = await Promise.all([
+                        resolveEmployeeDocAdmin(db, targetDocId),
+                        resolveSubmissionDocAdmin(db, targetDocId, targetDocId)
+                    ]);
+                    const docData = (targetEmp && targetEmp.exists) ? targetEmp.data() : ((targetSub && targetSub.exists) ? targetSub.data() : null);
+                    const docSites = docData ? getDocSites(docData) : [];
+                    if (docData && docSites.some(s => authz.sitesManaged.includes(s))) {
+                        isAuthorized = true;
+                    } else {
+                        console.warn(`[SECURITY] SEC-08 Blocked cross-site/unverified document access: Staff ${uid} attempted "${cleanStoragePath}"`);
+                        throw new functions.https.HttpsError('permission-denied', 'You do not have permission to view documents from this site.');
+                    }
+                }
             }
-        } else if (storagePath.startsWith('public/')) {
-            isAuthorized = true; // Anyone authenticated can view public assets
-        } else if (storagePath.startsWith(`employees/`)) {
-            const pathParts = storagePath.split('/');
+        } else if (authz.isBgvVendor && cleanStoragePath.startsWith('employees/')) {
+            const parts = cleanStoragePath.split('/');
+            const empId = parts[1];
+            const subFolder = parts[2] || '';
+            if (empId && subFolder === 'bgv') {
+                const bgvSnap = await db.collection('bgv_records').where('employeeId', '==', empId).limit(5).get();
+                const staffNameLower = (authz.name || '').toLowerCase().trim();
+                for (const d of bgvSnap.docs) {
+                    const bd = d.data() || {};
+                    if (bd.vendorId === uid || (bd.vendorName && staffNameLower && bd.vendorName.toLowerCase().trim() === staffNameLower)) {
+                        isAuthorized = true;
+                        break;
+                    }
+                }
+            }
+        } else if (cleanStoragePath.startsWith('employees/')) {
+            const pathParts = cleanStoragePath.split('/');
             const employeeIdInPath = pathParts[1];
-            
             if (employeeIdInPath) {
                 if (employeeIdInPath === uid) {
                     isAuthorized = true;
                 } else {
-                    // 1. Direct document ID lookup
-                    let empDoc = await db.collection('employees').doc(employeeIdInPath).get();
-                    let empData = empDoc.exists ? empDoc.data() : null;
-
-                    // 2. Fallback: Search by employeeId field (e.g. HY140001)
-                    if (!empData) {
-                        const snap = await db.collection('employees')
-                            .where('employeeId', '==', employeeIdInPath)
-                            .limit(1)
-                            .get();
-                        if (!snap.empty) {
-                            empDoc = snap.docs[0];
-                            empData = empDoc.data();
-                        }
+                    let empDoc = await resolveEmployeeDocAdmin(db, employeeIdInPath);
+                    if (!empDoc || !empDoc.exists) {
+                        empDoc = await resolveSubmissionDocAdmin(db, employeeIdInPath, employeeIdInPath);
                     }
-
-                    // 3. Fallback: Check onboarding_submissions
-                    if (!empData) {
-                        const subDoc = await db.collection('onboarding_submissions').doc(employeeIdInPath).get();
-                        if (subDoc.exists) {
-                            empDoc = subDoc;
-                            empData = subDoc.data();
-                        } else {
-                            const subSnap = await db.collection('onboarding_submissions')
-                                .where('employeeId', '==', employeeIdInPath)
-                                .limit(1)
-                                .get();
-                            if (!subSnap.empty) {
-                                empDoc = subSnap.docs[0];
-                                empData = empDoc.data();
-                            }
-                        }
-                    }
-
-                    if (empData) {
-                        if (
-                            empData.linkedUid === uid ||
-                            empData.uid === uid ||
-                            empData.employeeId === uid ||
-                            empData.portalId === uid ||
-                            (empDoc && empDoc.id === uid)
-                        ) {
-                            isAuthorized = true;
-                        }
+                    const empData = (empDoc && empDoc.exists) ? empDoc.data() : null;
+                    if (empData && (
+                        empData.linkedUid === uid ||
+                        empData.uid === uid ||
+                        empData.ownerUid === uid ||
+                        empData.employeeId === uid ||
+                        empData.portalId === uid ||
+                        empDoc.id === uid
+                    )) {
+                        isAuthorized = true;
                     }
                 }
             }
-        } else if (storagePath.startsWith(`onboarding/`)) {
-            const pathParts = storagePath.split('/');
+        } else if (cleanStoragePath.startsWith('onboarding/')) {
+            const pathParts = cleanStoragePath.split('/');
             const folderUid = pathParts[1];
-            
             if (folderUid === uid) {
-                isAuthorized = true; 
-            } else {
-                // Check if onboarding submission has matching Portal ID or linked Google account
-                const subDoc = await db.collection('onboarding_submissions').doc(folderUid).get();
-                if (subDoc.exists && (subDoc.data().linkedUid === uid || subDoc.data().uid === uid || subDoc.data().employeeId === uid)) {
-                    isAuthorized = true;
+                isAuthorized = true;
+            } else if (folderUid) {
+                const subDoc = await resolveSubmissionDocAdmin(db, folderUid, folderUid);
+                if (subDoc && subDoc.exists) {
+                    const s = subDoc.data();
+                    if (s.linkedUid === uid || s.uid === uid || s.ownerUid === uid || s.employeeId === uid || subDoc.id === uid) {
+                        isAuthorized = true;
+                    }
                 } else {
-                    const subSnap = await db.collection('onboarding_submissions')
-                        .where('linkedUid', '==', folderUid)
-                        .limit(1)
-                        .get();
-                    if (!subSnap.empty) {
-                        const subData = subSnap.docs[0].data();
-                        if (subData.linkedUid === uid || subData.uid === uid || subData.employeeId === uid || subSnap.docs[0].id === uid) {
+                    const [subSnap, subSnap2] = await Promise.all([
+                        db.collection('onboarding_submissions').where('linkedUid', '==', folderUid).limit(1).get(),
+                        db.collection('onboarding_submissions').where('uid', '==', folderUid).limit(1).get()
+                    ]);
+                    const matched = !subSnap.empty ? subSnap.docs[0] : (!subSnap2.empty ? subSnap2.docs[0] : null);
+                    if (matched) {
+                        const sd = matched.data();
+                        if (sd.linkedUid === uid || sd.uid === uid || sd.ownerUid === uid || sd.employeeId === uid || matched.id === uid) {
                             isAuthorized = true;
-                        }
-                    } else {
-                        const subSnap2 = await db.collection('onboarding_submissions')
-                            .where('uid', '==', folderUid)
-                            .limit(1)
-                            .get();
-                        if (!subSnap2.empty) {
-                            const subData = subSnap2.docs[0].data();
-                            if (subData.linkedUid === uid || subData.uid === uid || subData.employeeId === uid || subSnap2.docs[0].id === uid) {
-                                isAuthorized = true;
-                            }
                         }
                     }
                 }
             }
 
-            // Check 4: Draft submissions — draft_submissions/{folderUid}
-            if (!isAuthorized) {
+            if (!isAuthorized && folderUid) {
                 const draftDoc = await db.collection('draft_submissions').doc(folderUid).get();
                 if (draftDoc.exists) {
                     const d = draftDoc.data();
@@ -2170,31 +2649,27 @@ exports.getSecureDocumentURL = secureOnCall(async (request) => {
                         d.activeSessionUid === uid ||
                         d.uid === uid ||
                         d.linkedUid === uid ||
-                        (request.auth.token && request.auth.token.email && d.ownerEmail === request.auth.token.email)
+                        (verifiedEmail && d.ownerEmail && d.ownerEmail.toLowerCase().trim() === verifiedEmail)
                     ) {
                         isAuthorized = true;
                     }
                 }
             }
-        } else if (storagePath.startsWith(`users/`)) {
-            const pathParts = storagePath.split('/');
+        } else if (cleanStoragePath.startsWith('users/')) {
+            const pathParts = cleanStoragePath.split('/');
             const portalUserId = pathParts[1];
-            
             if (portalUserId) {
                 if (portalUserId === uid) {
                     isAuthorized = true;
                 } else {
-                    // Check employees collection
                     const empDoc = await db.collection('employees').doc(portalUserId).get();
-                    if (empDoc.exists && empDoc.data().linkedUid === uid) {
+                    if (empDoc.exists && (empDoc.data().linkedUid === uid || empDoc.data().uid === uid)) {
                         isAuthorized = true;
                     } else {
-                        // Check onboarding_submissions
                         const subDoc = await db.collection('onboarding_submissions').doc(portalUserId).get();
                         if (subDoc.exists && (subDoc.data().linkedUid === uid || subDoc.data().uid === uid || subDoc.data().employeeId === uid)) {
                             isAuthorized = true;
                         } else {
-                            // Check draft_submissions
                             const draftDoc = await db.collection('draft_submissions').doc(portalUserId).get();
                             if (draftDoc.exists && draftDoc.data().ownerUid === uid) {
                                 isAuthorized = true;
@@ -2204,7 +2679,7 @@ exports.getSecureDocumentURL = secureOnCall(async (request) => {
                 }
             }
         } else {
-            console.warn(`[SECURITY] Unauthorized access attempt by ${uid} for path: ${storagePath}`);
+            console.warn(`[SECURITY] Unauthorized access attempt by ${uid} for path: ${cleanStoragePath}`);
             throw new functions.https.HttpsError('permission-denied', 'You do not have permission to view this document.');
         }
 
@@ -2214,11 +2689,11 @@ exports.getSecureDocumentURL = secureOnCall(async (request) => {
 
         // 3. Generate Signed URL
         const bucket = admin.storage().bucket();
-        const file = bucket.file(storagePath);
+        const file = bucket.file(cleanStoragePath);
         
         const [exists] = await file.exists();
         if (!exists) {
-            console.warn(`[STORAGE] File not found: ${storagePath}`);
+            console.warn(`[STORAGE] File not found: ${cleanStoragePath}`);
             throw new functions.https.HttpsError('not-found', 'The requested file does not exist.');
         }
 
@@ -2264,69 +2739,68 @@ exports.getBatchSignedViewUrls = secureOnCall(async (request) => {
     const uid = request.auth.uid;
 
     try {
-        // 1. Check if caller is Admin or Staff
-        let isAdminOrStaff = false;
-        let staffDoc = null;
-        if (request.auth.token && (request.auth.token.isAdmin === true || request.auth.token.isSuperAdmin === true)) {
-            isAdminOrStaff = true;
-        } else {
-            const [userSnap, staffSnap, staffAccSnap] = await Promise.all([
-                db.collection('users').doc(uid).get(),
-                db.collection('staff').doc(uid).get(),
-                db.collection('staff_accounts').doc(uid).get()
-            ]);
-            staffDoc = (staffAccSnap.exists ? staffAccSnap.data() : (staffSnap.exists ? staffSnap.data() : (userSnap.exists ? userSnap.data() : null)));
-            if (staffDoc && staffDoc.isDisabled !== true && staffDoc.isActive !== false && staffDoc.status !== 'relieved' && staffDoc.status !== 'terminated') {
-                isAdminOrStaff = true;
-            } else if (request.auth.token && request.auth.token.email && request.auth.token.email_verified) {
-                const email = request.auth.token.email;
-                const [usersByEmail, staffByEmail, staffAccByEmail] = await Promise.all([
-                    db.collection('users').where('email', '==', email).limit(1).get(),
-                    db.collection('staff').where('email', '==', email).limit(1).get(),
-                    db.collection('staff_accounts').where('email', '==', email).limit(1).get()
-                ]);
-                const matchedDoc = (!staffAccByEmail.empty ? staffAccByEmail.docs[0] : (!staffByEmail.empty ? staffByEmail.docs[0] : (!usersByEmail.empty ? usersByEmail.docs[0] : null)));
-                if (matchedDoc) {
-                    const sData = matchedDoc.data();
-                    if (sData.isDisabled !== true && sData.isActive !== false && sData.status !== 'relieved' && sData.status !== 'terminated') {
-                        isAdminOrStaff = true;
-                        staffDoc = sData;
-                    }
-                }
-            }
-        }
+        const token = request.auth.token || {};
+        const verifiedEmail = (token.email_verified === true && token.email) ? token.email.toLowerCase().trim() : '';
+        const authz = await resolveStaffAuthz(db, uid, token, { allowEmployee: true, includeSupervisorSites: true });
+        const isAdminOrStaff = authz.isActiveStaff;
+        const isSuperAdminCaller = authz.isSuperAdmin ||
+            (isAdminOrStaff && (
+                authz.permissions.includes('EMPLOYEES_VIEW_SCOPE_ALL') ||
+                authz.permissions.includes('SUBMISSIONS_VIEW_SCOPE_ALL') ||
+                authz.permissions.includes('MANAGE_ALL_SITES') ||
+                authz.permissions.includes('MANAGE_SITES')
+            ));
+        const staffSites = authz.sitesManaged;
 
-        const isSuperAdminCaller = (request.auth.token && request.auth.token.isSuperAdmin) || 
-                                   (staffDoc && (staffDoc.roleId === 'role-super-admin' || staffDoc.type === 'Admin')) ||
-                                   (request.auth.token && request.auth.token.permissions && request.auth.token.permissions.includes('EMPLOYEES_VIEW_SCOPE_ALL'));
-        const staffSites = (staffDoc && Array.isArray(staffDoc.sitesManaged)) ? staffDoc.sitesManaged : (request.auth.token?.sitesManaged || []);
+        const getDocSites = (d = {}) => Array.from(new Set([
+            d.currentSiteId,
+            d.siteId,
+            ...(Array.isArray(d.assignedSiteIds) ? d.assignedSiteIds : [])
+        ].filter(Boolean)));
 
         // Cache authorization decisions per target ID / folder to avoid repeated Firestore lookups
         const authCache = new Map();
 
         const checkPathAuthorization = async (p) => {
-            if (isAdminOrStaff && isSuperAdminCaller) return true;
             if (typeof p !== 'string') return false;
-            const cleanPath = p.trim().replace(/^\/+/, '');
+            const cleanPath = p.replace(/\\/g, '/').trim().replace(/^\/+/, '');
+            if (!cleanPath || cleanPath.includes('..') || cleanPath.includes('\0')) return false;
             if (cleanPath.startsWith('public/')) return true;
+            if (isAdminOrStaff && isSuperAdminCaller) return true;
 
             const parts = cleanPath.split('/');
             const root = parts[0];
             const targetId = parts[1];
 
             if (isAdminOrStaff) {
-                if (!targetId) return true;
+                if (cleanPath.startsWith('site_assets/') || cleanPath.startsWith('blog_assets/') || cleanPath.startsWith('portal_assets/')) {
+                    return true;
+                }
+                if (!targetId) return false;
                 const cacheKey = `staff_site:${targetId}`;
                 if (authCache.has(cacheKey)) return authCache.get(cacheKey);
                 const [targetEmp, targetSub] = await Promise.all([
-                    db.collection('employees').doc(targetId).get(),
-                    db.collection('onboarding_submissions').doc(targetId).get()
+                    resolveEmployeeDocAdmin(db, targetId),
+                    resolveSubmissionDocAdmin(db, targetId, targetId)
                 ]);
-                const docData = (targetEmp.exists ? targetEmp.data() : (targetSub.exists ? targetSub.data() : null)) || {};
-                const docSite = docData.siteId || docData.currentSiteId || '';
-                const allowed = (!docSite || staffSites.includes(docSite));
+                const docData = (targetEmp && targetEmp.exists) ? targetEmp.data() : ((targetSub && targetSub.exists) ? targetSub.data() : null);
+                const docSites = docData ? getDocSites(docData) : [];
+                // Fail closed when target doc or site cannot be verified (UDF-AUD-07 / UDF-AUD-225 / UDF-AUD-244)
+                const allowed = Boolean(docData && docSites.some(s => staffSites.includes(s)));
                 authCache.set(cacheKey, allowed);
                 return allowed;
+            }
+
+            if (authz.isBgvVendor && root === 'employees' && targetId && parts[2] === 'bgv') {
+                const bgvSnap = await db.collection('bgv_records').where('employeeId', '==', targetId).limit(5).get();
+                const staffNameLower = (authz.name || '').toLowerCase().trim();
+                for (const d of bgvSnap.docs) {
+                    const bd = d.data() || {};
+                    if (bd.vendorId === uid || (bd.vendorName && staffNameLower && bd.vendorName.toLowerCase().trim() === staffNameLower)) {
+                        return true;
+                    }
+                }
+                return false;
             }
 
             if (!root || !targetId) return false;
@@ -2338,43 +2812,40 @@ exports.getBatchSignedViewUrls = secureOnCall(async (request) => {
                 if (targetId === uid) {
                     authorized = true;
                 } else {
-                    let empDoc = await db.collection('employees').doc(targetId).get();
-                    let empData = empDoc.exists ? empDoc.data() : null;
-                    if (!empData) {
-                        const snap = await db.collection('employees').where('employeeId', '==', targetId).limit(1).get();
-                        if (!snap.empty) empData = snap.docs[0].data();
+                    let empDoc = await resolveEmployeeDocAdmin(db, targetId);
+                    if (!empDoc || !empDoc.exists) {
+                        empDoc = await resolveSubmissionDocAdmin(db, targetId, targetId);
                     }
-                    if (!empData) {
-                        const subDoc = await db.collection('onboarding_submissions').doc(targetId).get();
-                        if (subDoc.exists) empData = subDoc.data();
-                        else {
-                            const subSnap = await db.collection('onboarding_submissions').where('employeeId', '==', targetId).limit(1).get();
-                            if (!subSnap.empty) empData = subSnap.docs[0].data();
-                        }
-                    }
-                    if (empData) {
-                        if (
-                            empData.linkedUid === uid ||
-                            empData.uid === uid ||
-                            empData.employeeId === uid ||
-                            empData.portalId === uid
-                        ) {
-                            authorized = true;
-                        }
+                    const empData = (empDoc && empDoc.exists) ? empDoc.data() : null;
+                    if (empData && (
+                        empData.linkedUid === uid ||
+                        empData.uid === uid ||
+                        empData.ownerUid === uid ||
+                        empData.employeeId === uid ||
+                        empData.portalId === uid ||
+                        empDoc.id === uid
+                    )) {
+                        authorized = true;
                     }
                 }
             } else if (root === 'onboarding') {
                 if (targetId === uid) {
                     authorized = true;
                 } else {
-                    const subDoc = await db.collection('onboarding_submissions').doc(targetId).get();
-                    if (subDoc.exists && (subDoc.data().linkedUid === uid || subDoc.data().uid === uid || subDoc.data().employeeId === uid)) {
+                    const subDoc = await resolveSubmissionDocAdmin(db, targetId, targetId);
+                    if (subDoc && subDoc.exists && (subDoc.data().linkedUid === uid || subDoc.data().uid === uid || subDoc.data().ownerUid === uid || subDoc.data().employeeId === uid || subDoc.id === uid)) {
                         authorized = true;
                     } else {
                         const draftDoc = await db.collection('draft_submissions').doc(targetId).get();
                         if (draftDoc.exists) {
                             const d = draftDoc.data();
-                            if (d.ownerUid === uid || d.activeSessionUid === uid || d.uid === uid || d.linkedUid === uid || (request.auth.token && request.auth.token.email && d.ownerEmail === request.auth.token.email)) {
+                            if (
+                                d.ownerUid === uid ||
+                                d.activeSessionUid === uid ||
+                                d.uid === uid ||
+                                d.linkedUid === uid ||
+                                (verifiedEmail && d.ownerEmail && d.ownerEmail.toLowerCase().trim() === verifiedEmail)
+                            ) {
                                 authorized = true;
                             }
                         }
@@ -2447,38 +2918,47 @@ exports.moveStorageFolder = secureOnCall(async (request) => {
     try {
         const db = admin.firestore();
         const uid = request.auth.uid;
-
-        // 1. Check if caller is Admin or Staff
-        let isAdminOrStaff = false;
-        const [userSnap, staffSnap, staffAccSnap] = await Promise.all([
-            db.collection('users').doc(uid).get(),
-            db.collection('staff').doc(uid).get(),
-            db.collection('staff_accounts').doc(uid).get()
-        ]);
-        
-        if (userSnap.exists || staffSnap.exists || staffAccSnap.exists) {
-            const staffDoc = (staffAccSnap.exists ? staffAccSnap.data() : (staffSnap.exists ? staffSnap.data() : userSnap.data())) || {};
-            if (staffDoc.isDisabled === true || staffDoc.isActive === false || staffDoc.status === 'relieved' || staffDoc.status === 'terminated') {
-                throw new functions.https.HttpsError('permission-denied', 'This staff account is disabled. Access denied.');
-            }
-            isAdminOrStaff = true;
+        const token = request.auth.token || {};
+        const cleanSource = String(sourcePath).replace(/\\/g, '/').replace(/^\/+/, '');
+        const cleanDest = String(destinationPath).replace(/\\/g, '/').replace(/^\/+/, '');
+        if (!cleanSource || !cleanDest || cleanSource.includes('\0') || cleanDest.includes('\0')) {
+            throw new functions.https.HttpsError('invalid-argument', 'Invalid source or destination path.');
         }
 
-        // Check custom claims if not already confirmed staff
-        if (!isAdminOrStaff && request.auth.token && (request.auth.token.isAdmin || request.auth.token.isSuperAdmin)) {
-            isAdminOrStaff = true;
-        }
+        const authz = await resolveStaffAuthz(db, uid, token, { allowEmployee: true, includeSupervisorSites: true });
+        await assertPortalWritable(db, authz.isSuperAdmin);
 
-        // If caller is NOT Admin or Staff, enforce strict ownership of BOTH source and destination (SEC-01 IDOR fix)
-        if (!isAdminOrStaff) {
-            if (sourcePath.includes('..') || destinationPath.includes('..')) {
-                throw new functions.https.HttpsError('invalid-argument', 'Path traversal is not permitted.');
+        const isAdminOrStaff = authz.isActiveStaff;
+        const hasGlobalScope = authz.isSuperAdmin ||
+            authz.permissions.includes('EMPLOYEES_VIEW_SCOPE_ALL') ||
+            authz.permissions.includes('SUBMISSIONS_VIEW_SCOPE_ALL') ||
+            authz.permissions.includes('MANAGE_ALL_SITES');
+
+        if (isAdminOrStaff) {
+            if (!hasGlobalScope) {
+                const getDocSites = (d = {}) => Array.from(new Set([
+                    d.currentSiteId,
+                    d.siteId,
+                    ...(Array.isArray(d.assignedSiteIds) ? d.assignedSiteIds : [])
+                ].filter(Boolean)));
+                const checkStaffPathSite = async (p) => {
+                    const segs = p.split('/');
+                    const root = segs[0];
+                    const targetId = segs[1];
+                    if (!['onboarding', 'employees', 'draft_submissions'].includes(root) || !targetId) return false;
+                    const empSnap = await resolveEmployeeDocAdmin(db, targetId);
+                    const subSnap = (!empSnap || !empSnap.exists) ? await resolveSubmissionDocAdmin(db, targetId, targetId) : null;
+                    const docData = (empSnap && empSnap.exists) ? empSnap.data() : ((subSnap && subSnap.exists) ? subSnap.data() : null);
+                    const docSites = docData ? getDocSites(docData) : [];
+                    return Boolean(docData && docSites.some(s => authz.sitesManaged.includes(s)));
+                };
+                const [srcOk, dstOk] = await Promise.all([checkStaffPathSite(cleanSource), checkStaffPathSite(cleanDest)]);
+                if (!srcOk || !dstOk) {
+                    throw new functions.https.HttpsError('permission-denied', 'You do not have site management authority for the source or destination storage folder.');
+                }
             }
-
-            const cleanSource = sourcePath.replace(/^\/+/, '');
-            const cleanDest = destinationPath.replace(/^\/+/, '');
-
-            // Collect all identifiers that legitimately belong to this caller
+        } else {
+            // Non-admin caller: enforce strict ownership of BOTH source and destination (SEC-01 IDOR fix)
             const allowedIds = new Set([uid]);
             const [byUidSnap, byLinkedSnap, directDoc] = await Promise.all([
                 db.collection('employees').where('uid', '==', uid).limit(1).get(),
@@ -2565,17 +3045,17 @@ exports.deleteStoragePath = secureOnCall(async (request) => {
         throw new functions.https.HttpsError('permission-denied', 'Account is disabled.');
     }
 
-    const { storagePath, isFolder } = request.data || {};
+    const { storagePath, isFolder, correctionToken, correctionSessionToken } = request.data || {};
     if (!storagePath || typeof storagePath !== 'string') {
         throw new functions.https.HttpsError('invalid-argument', 'Valid storagePath is required.');
     }
 
-    const cleanPath = storagePath.replace(/^\/+/, '').trim();
+    const cleanPath = storagePath.replace(/\\/g, '/').replace(/^\/+/, '').trim();
     if (!cleanPath) {
         throw new functions.https.HttpsError('invalid-argument', 'storagePath cannot be root.');
     }
 
-    if (cleanPath.includes('..')) {
+    if (cleanPath.includes('..') || cleanPath.includes('\0')) {
         throw new functions.https.HttpsError('invalid-argument', 'Path traversal is not permitted.');
     }
 
@@ -2587,41 +3067,54 @@ exports.deleteStoragePath = secureOnCall(async (request) => {
         'corrections', 'portal_assets', 'documents', 'submissions', 'bgv', 'leaves'
     ];
 
-    const normalizedRoot = pathSegments[0]?.toLowerCase();
     if (pathSegments.length < 2 || forbiddenRoots.includes(cleanPath.toLowerCase()) || forbiddenRoots.includes(cleanPath.replace(/\/+$/, '').toLowerCase())) {
         console.warn(`[SECURITY] Blocked attempt to delete root or top-level directory: "${cleanPath}" by uid=${request.auth.uid}`);
         throw new functions.https.HttpsError('permission-denied', `Deletion of root directory "${cleanPath}" is strictly forbidden.`);
     }
 
     const uid = request.auth.uid;
+    const token = request.auth.token || {};
     const db = admin.firestore();
+    const authz = await resolveStaffAuthz(db, uid, token, { allowEmployee: true, includeSupervisorSites: true });
+    await assertPortalWritable(db, authz.isSuperAdmin);
 
-    // 1. Check if caller is Admin or Staff
+    const getDocSites = (d = {}) => Array.from(new Set([
+        d.currentSiteId,
+        d.siteId,
+        ...(Array.isArray(d.assignedSiteIds) ? d.assignedSiteIds : [])
+    ].filter(Boolean)));
+
+    // 1. Live Firestore Admin/Staff Authorization (UDF-AUD-07 / UDF-AUD-226)
     let isAuthorized = false;
-    if (request.auth.token && (request.auth.token.isAdmin || request.auth.token.isSuperAdmin)) {
+    if (authz.isSuperAdmin) {
         isAuthorized = true;
-    } else {
-        const [userSnap, staffSnap, staffAccSnap] = await Promise.all([
-            db.collection('users').doc(uid).get(),
-            db.collection('staff').doc(uid).get(),
-            db.collection('staff_accounts').doc(uid).get()
-        ]);
-        if (userSnap.exists || staffSnap.exists || staffAccSnap.exists) {
-            const staffDoc = (staffAccSnap.exists ? staffAccSnap.data() : (staffSnap.exists ? staffSnap.data() : userSnap.data())) || {};
-            if (staffDoc.isDisabled !== true && staffDoc.isActive !== false && staffDoc.status !== 'relieved' && staffDoc.status !== 'terminated') {
-                const isSuperAdmin = staffDoc.roleId === 'role-super-admin' || staffDoc.type === 'Admin';
-                // If deleting an entire employee directory (e.g. employees/{empId}), require SuperAdmin
-                if (isFolder && pathSegments[0] === 'employees' && pathSegments.length === 2 && !isSuperAdmin) {
-                    throw new functions.https.HttpsError('permission-denied', 'Only SuperAdmin can delete an entire employee directory.');
-                }
+    } else if (authz.isActiveStaff) {
+        if ((isFolder || cleanPath.endsWith('/')) && pathSegments[0] === 'employees' && pathSegments.length === 2) {
+            throw new functions.https.HttpsError('permission-denied', 'Only SuperAdmin can delete an entire employee directory.');
+        }
+        const hasGlobal = authz.permissions.includes('EMPLOYEES_VIEW_SCOPE_ALL') ||
+            authz.permissions.includes('SUBMISSIONS_VIEW_SCOPE_ALL') ||
+            authz.permissions.includes('MANAGE_ALL_SITES');
+        if (['public', 'site_assets', 'blog_assets', 'portal_assets'].includes(pathSegments[0])) {
+            if (authz.permissions.includes('MANAGE_SYSTEM') || authz.permissions.includes('MANAGE_WEBSITE') || authz.permissions.includes('MANAGE_SITES') || authz.permissions.includes('SITES_MANAGE')) {
+                isAuthorized = true;
+            }
+        } else if (hasGlobal) {
+            isAuthorized = true;
+        } else if (['employees', 'onboarding'].includes(pathSegments[0]) && pathSegments[1]) {
+            const targetId = pathSegments[1];
+            const empSnap = await resolveEmployeeDocAdmin(db, targetId);
+            const subSnap = (!empSnap || !empSnap.exists) ? await resolveSubmissionDocAdmin(db, targetId, targetId) : null;
+            const docData = (empSnap && empSnap.exists) ? empSnap.data() : ((subSnap && subSnap.exists) ? subSnap.data() : null);
+            const docSites = docData ? getDocSites(docData) : [];
+            if (docData && docSites.some(s => authz.sitesManaged.includes(s))) {
                 isAuthorized = true;
             }
         }
     }
 
-    // 2. Candidate / Employee self-deletion checks
+    // 2. Candidate / Employee self-deletion or HMAC-verified Correction Session checks (UDF-AUD-05 / UDF-AUD-172)
     if (!isAuthorized) {
-        // Allow deleting their own files:
         if (
             cleanPath.startsWith(`onboarding/${uid}/`) ||
             cleanPath.startsWith(`draft_submissions/${uid}/`) ||
@@ -2634,9 +3127,8 @@ exports.deleteStoragePath = secureOnCall(async (request) => {
         ) {
             isAuthorized = true;
         } else if (cleanPath.startsWith('onboarding/')) {
-            const folderId = cleanPath.split('/')[1];
+            const folderId = pathSegments[1];
             if (folderId) {
-                // Check draft_submissions or onboarding_submissions
                 const [draftDoc, subDoc] = await Promise.all([
                     db.collection('draft_submissions').doc(folderId).get(),
                     db.collection('onboarding_submissions').doc(folderId).get()
@@ -2649,32 +3141,40 @@ exports.deleteStoragePath = secureOnCall(async (request) => {
                 }
                 if (!isAuthorized && subDoc.exists) {
                     const sd = subDoc.data();
-                    if (sd.linkedUid === uid || sd.uid === uid || sd.employeeId === uid) {
+                    if (sd.linkedUid === uid || sd.uid === uid || sd.ownerUid === uid || sd.employeeId === uid) {
+                        isAuthorized = true;
+                    }
+                }
+                if (!isAuthorized && correctionToken && correctionSessionToken) {
+                    const hmacRes = await verifyCorrectionSessionHmac(db, correctionToken, correctionSessionToken, [folderId]);
+                    if (hmacRes.valid) {
                         isAuthorized = true;
                     }
                 }
             }
         } else if (cleanPath.startsWith('employees/')) {
-            const empId = cleanPath.split('/')[1];
+            const empId = pathSegments[1];
             if (empId) {
-                let empDoc = await db.collection('employees').doc(empId).get();
-                if (!empDoc.exists) {
-                    const byEmpId = await db.collection('employees').where('employeeId', '==', empId).limit(1).get();
-                    if (!byEmpId.empty) empDoc = byEmpId.docs[0];
-                    else {
-                        const byPortalId = await db.collection('employees').where('portalId', '==', empId).limit(1).get();
-                        if (!byPortalId.empty) empDoc = byPortalId.docs[0];
-                    }
-                }
+                const empDoc = await resolveEmployeeDocAdmin(db, empId);
                 if (empDoc && empDoc.exists) {
                     const ed = empDoc.data();
-                    if (ed.linkedUid === uid || ed.uid === uid || ed.portalId === uid || ed.employeeId === uid || empDoc.id === uid) {
+                    if (ed.linkedUid === uid || ed.uid === uid || ed.ownerUid === uid || ed.portalId === uid || ed.employeeId === uid || empDoc.id === uid) {
                         isAuthorized = true;
-                    } else if (ed.activeCorrectionToken) {
-                        const crDoc = await db.collection('correction_requests').doc(ed.activeCorrectionToken).get();
-                        if (crDoc.exists && crDoc.data().status === 'pending') {
+                    } else if (correctionToken && correctionSessionToken) {
+                        const hmacRes = await verifyCorrectionSessionHmac(
+                            db,
+                            correctionToken,
+                            correctionSessionToken,
+                            [empId, empDoc.id, ed.employeeId, ed.portalId].filter(Boolean)
+                        );
+                        if (hmacRes.valid) {
                             isAuthorized = true;
                         }
+                    }
+                } else if (correctionToken && correctionSessionToken) {
+                    const hmacRes = await verifyCorrectionSessionHmac(db, correctionToken, correctionSessionToken, [empId]);
+                    if (hmacRes.valid) {
+                        isAuthorized = true;
                     }
                 }
             }
@@ -2726,18 +3226,29 @@ exports.getStorageFolderSizeServer = secureOnCall(async (request) => {
         return { totalBytes: 0 };
     }
 
-    const cleanPath = folderPath.replace(/^\/+/, '').trim();
+    const cleanPath = folderPath.replace(/\\/g, '/').replace(/^\/+/, '').trim();
+    if (cleanPath.includes('..') || cleanPath.includes('\0')) {
+        return { totalBytes: 0 };
+    }
     const uid = request.auth.uid;
     const db = admin.firestore();
+    const authz = await resolveStaffAuthz(db, uid, request.auth.token || {}, { allowEmployee: true, includeSupervisorSites: true });
 
-    // Check authorization: caller can view their own folder or must be staff/admin
     let isAuthorized = cleanPath.startsWith(`onboarding/${uid}`) || cleanPath.startsWith(`draft_submissions/${uid}`) || cleanPath.startsWith(`employees/${uid}`);
-    if (!isAuthorized) {
-        if (request.auth.token && (request.auth.token.isAdmin || request.auth.token.isSuperAdmin)) {
+    if (!isAuthorized && authz.isActiveStaff) {
+        if (authz.isSuperAdmin || authz.permissions.includes('EMPLOYEES_VIEW_SCOPE_ALL') || authz.permissions.includes('MANAGE_ALL_SITES')) {
             isAuthorized = true;
         } else {
-            const staffSnap = await db.collection('staff_accounts').doc(uid).get();
-            if (staffSnap.exists && staffSnap.data().isDisabled !== true && staffSnap.data().isActive !== false) isAuthorized = true;
+            const targetId = cleanPath.split('/')[1];
+            if (targetId) {
+                const empSnap = await resolveEmployeeDocAdmin(db, targetId);
+                const subSnap = (!empSnap || !empSnap.exists) ? await resolveSubmissionDocAdmin(db, targetId, targetId) : null;
+                const docData = (empSnap && empSnap.exists) ? empSnap.data() : ((subSnap && subSnap.exists) ? subSnap.data() : null);
+                const docSites = docData ? [docData.currentSiteId, docData.siteId, ...(Array.isArray(docData.assignedSiteIds) ? docData.assignedSiteIds : [])].filter(Boolean) : [];
+                if (docData && docSites.some(s => authz.sitesManaged.includes(s))) {
+                    isAuthorized = true;
+                }
+            }
         }
     }
     if (!isAuthorized && cleanPath.startsWith('onboarding/')) {
@@ -2815,7 +3326,22 @@ exports.autoDeleteRecycleBin = onSchedule({
     const now = Date.now();
     let deletedCount = 0;
 
-    let maxAllowedDeletes = 10000; // Large default cap
+    // Load configurable portal settings before quota computation (UDF-AUD-242)
+    let portalCfg = {};
+    try {
+        const configDoc = await db.collection('settings').doc('portal_config').get();
+        if (configDoc.exists) portalCfg = configDoc.data() || {};
+    } catch (cfgErr) {
+        console.warn('[CRON] Could not read portal_config:', cfgErr.message);
+    }
+
+    const configuredQuota = Number(portalCfg.firestoreDailyWriteQuota);
+    const dailyWriteQuota = (!isNaN(configuredQuota) && configuredQuota > 0) ? configuredQuota : 50000;
+    const configuredBuffer = Number(portalCfg.firestoreWriteSafetyBuffer);
+    const writeSafetyBuffer = (!isNaN(configuredBuffer) && configuredBuffer >= 0) ? configuredBuffer : 2000;
+    const configuredFallbackCap = Number(portalCfg.cronFallbackDeletes);
+    const fallbackCap = (!isNaN(configuredFallbackCap) && configuredFallbackCap > 0) ? configuredFallbackCap : 2000;
+    let maxAllowedDeletes = 10000;
 
     // Check remaining daily write quota using Google Monitoring API
     try {
@@ -2855,21 +3381,23 @@ exports.autoDeleteRecycleBin = onSchedule({
                     }
                 }
                 
-                // Firestore free tier has 20,000 writes/day. We leave a safety buffer of 2,000 writes.
-                const remainingWrites = 20000 - todayWrites - 2000;
+                const remainingWrites = dailyWriteQuota - todayWrites - writeSafetyBuffer;
                 
                 if (remainingWrites > 0) {
-                    maxAllowedDeletes = remainingWrites;
-                    console.log(`[CRON] Today's writes so far: ${todayWrites}. Remaining free-tier write quota: ${remainingWrites}.`);
+                    maxAllowedDeletes = Math.min(maxAllowedDeletes, remainingWrites);
+                    console.log(`[CRON] Today's writes: ${todayWrites}/${dailyWriteQuota}. Max deletes this run: ${maxAllowedDeletes}.`);
                 } else {
                     maxAllowedDeletes = 0;
-                    console.warn(`[CRON] Daily free-tier write limit nearly reached. Aborting cleanup to save quota.`);
+                    console.warn(`[CRON] Daily write budget reached (${todayWrites}/${dailyWriteQuota}). Aborting cleanup.`);
                 }
+            } else {
+                maxAllowedDeletes = fallbackCap;
+                console.warn(`[CRON] Monitoring API returned HTTP ${res.status}; using fallback delete limit (${fallbackCap}).`);
             }
         }
     } catch (metricErr) {
-        console.warn(`[CRON] Failed to query GCP metrics, using fallback limit:`, metricErr.message);
-        maxAllowedDeletes = 500; // Safe fallback limit
+        console.warn(`[CRON] Failed to query GCP metrics, using configurable fallback limit (${fallbackCap}):`, metricErr.message);
+        maxAllowedDeletes = fallbackCap;
     }
 
     const performHardDelete = async (docSnap, collectionName, isAbandoned = false) => {
@@ -2888,30 +3416,40 @@ exports.autoDeleteRecycleBin = onSchedule({
             const uniqueId = docSnap.id;
             console.log(`[CRON] Hard deleting ${collectionName} ${uniqueId}${isAbandoned ? ' (Abandoned >30d)' : ` (deletedAt: ${data.deletedAt})`}`);
 
-            // 1. Delete associated Firebase Storage folder
+            // 1. Delete all associated Firebase Storage prefixes across docId, employeeId, portalId, and uid (UDF-AUD-56)
             if (collectionName === 'employees') {
-                await bucket.deleteFiles({ prefix: `employees/${docSnap.id}/` });
-                console.log(`[CRON] Wiped Firebase Storage folder for employees/${docSnap.id}`);
+                const empStoragePrefixes = Array.from(new Set(
+                    [docSnap.id, data.employeeId, data.portalId]
+                        .filter(Boolean)
+                        .map(id => `employees/${String(id).trim()}/`)
+                ));
+                await Promise.all(empStoragePrefixes.map(p => bucket.deleteFiles({ prefix: p, force: true }).catch(() => {})));
+                if (data.portalId || data.submissionId) {
+                    const subPrefId = data.submissionId || data.portalId;
+                    await bucket.deleteFiles({ prefix: `onboarding/${subPrefId}/`, force: true }).catch(() => {});
+                }
+                console.log(`[CRON] Wiped Firebase Storage folders for employee ${docSnap.id}`);
             } else if (collectionName === 'onboarding_submissions') {
-                await bucket.deleteFiles({ prefix: `onboarding/${docSnap.id}/` });
-                if (data.linkedUid) {
-                    await bucket.deleteFiles({ prefix: `onboarding/${data.linkedUid}/` });
-                }
-                if (data.uid) {
-                    await bucket.deleteFiles({ prefix: `onboarding/${data.uid}/` });
-                }
+                const onbPrefixes = Array.from(new Set(
+                    [docSnap.id, data.linkedUid, data.uid]
+                        .filter(Boolean)
+                        .map(id => `onboarding/${String(id).trim()}/`)
+                ));
+                await Promise.all(onbPrefixes.map(p => bucket.deleteFiles({ prefix: p, force: true }).catch(() => {})));
                 console.log(`[CRON] Wiped Firebase Storage folder for ${docSnap.id} and associated applicant folders`);
             }
 
-            // 2. Cascade delete requests across both doc ID and badge ID (UDF-AUD-56)
+            // 2. Cascade delete requests across doc ID, employeeId, submissionId, portalId, uid (UDF-AUD-56)
             const deleteAssociated = async (id) => {
                 if (!id) return;
-                const reqCollections = ['leave_requests', 'account_updates', 'resignations', 'disciplinary_actions', '_auth_attempts'];
+                const reqCollections = ['leave_requests', 'account_updates', 'resignations', 'disciplinary_actions', '_auth_attempts', 'daily_quiz_logs', 'gamification_logs'];
                 for (const reqCol of reqCollections) {
-                    const q = db.collection(reqCol).where('employeeId', '==', id);
+                    const fieldName = (reqCol === 'daily_quiz_logs' || reqCol === 'gamification_logs') ? 'userId' : 'employeeId';
+                    const q = db.collection(reqCol).where(fieldName, '==', id);
                     const snaps = await q.get();
-                    const promises = snaps.docs.map(d => d.ref.delete());
-                    await Promise.all(promises);
+                    if (!snaps.empty) {
+                        await Promise.all(snaps.docs.map(d => d.ref.delete()));
+                    }
                 }
             };
             
@@ -2922,16 +3460,19 @@ exports.autoDeleteRecycleBin = onSchedule({
             if (data.submissionId && data.submissionId !== uniqueId) {
                 await deleteAssociated(data.submissionId);
             }
-            if (collectionName === 'onboarding_submissions' && docSnap.id.startsWith('SUB-')) {
-                await deleteAssociated(docSnap.id);
+            if (data.portalId && data.portalId !== uniqueId) {
+                await deleteAssociated(data.portalId);
             }
 
-            // Cascade delete or disable Firebase Auth account to prevent orphaned logins
+            // Cascade delete Firebase Auth account to prevent orphaned logins (excluding staff accounts)
             const authUid = data.linkedUid || data.uid || data.ownerUid || data.portalId;
-            if (authUid && authUid.length > 5) {
+            if (authUid && authUid !== 'none' && authUid.length > 5) {
                 try {
-                    await admin.auth().deleteUser(authUid);
-                    console.log(`[CRON] Deleted Firebase Auth user ${authUid} for ${uniqueId}`);
+                    const staffChk = await db.collection('staff_accounts').doc(authUid).get();
+                    if (!staffChk.exists) {
+                        await admin.auth().deleteUser(authUid);
+                        console.log(`[CRON] Deleted Firebase Auth user ${authUid} for ${uniqueId}`);
+                    }
                 } catch (authErr) {
                     // Non-fatal if user already deleted
                 }
@@ -2952,7 +3493,7 @@ exports.autoDeleteRecycleBin = onSchedule({
         const empSnap = await db.collection('employees').where('deletedAt', '<=', thirtyDaysAgoIso).get();
         for (const doc of empSnap.docs) {
             if (deletedCount >= maxAllowedDeletes) {
-                console.log(`[CRON] Capped cleanup at ${deletedCount} deletes to protect free tier quota.`);
+                console.log(`[CRON] Capped cleanup at ${deletedCount} deletes.`);
                 break;
             }
             await performHardDelete(doc, 'employees');
@@ -2963,26 +3504,70 @@ exports.autoDeleteRecycleBin = onSchedule({
             const subSnap = await db.collection('onboarding_submissions').where('deletedAt', '<=', thirtyDaysAgoIso).get();
             for (const doc of subSnap.docs) {
                 if (deletedCount >= maxAllowedDeletes) {
-                    console.log(`[CRON] Capped cleanup at ${deletedCount} deletes to protect free tier quota.`);
+                    console.log(`[CRON] Capped cleanup at ${deletedCount} deletes.`);
                     break;
                 }
                 await performHardDelete(doc, 'onboarding_submissions');
             }
         }
 
-        // Query expired items in /recycle_bin (UDF13-13)
+        // Query expired items in /recycle_bin and purge underlying entities + Storage + Auth (UDF-AUD-56 / UDF-AUD-227)
         if (deletedCount < maxAllowedDeletes) {
             const expiredBinSnap = await db.collection('recycle_bin').where('deletedAt', '<=', thirtyDaysAgoIso).get();
             for (const binDoc of expiredBinSnap.docs) {
                 if (deletedCount >= maxAllowedDeletes) break;
+                const binData = binDoc.data() || {};
+                const iType = String(binData.itemType || '').toUpperCase();
+                const origId = binData.originalId;
+                const innerData = binData.data || {};
+                try {
+                    if (iType === 'EMPLOYEE' && origId) {
+                        const empTarget = await db.collection('employees').doc(origId).get();
+                        if (empTarget.exists) {
+                            await performHardDelete(empTarget, 'employees', true);
+                        } else {
+                            const empIdVal = innerData.employeeId;
+                            await bucket.deleteFiles({ prefix: `employees/${origId}/`, force: true }).catch(() => {});
+                            if (empIdVal) await bucket.deleteFiles({ prefix: `employees/${empIdVal}/`, force: true }).catch(() => {});
+                        }
+                    } else if (iType === 'SUBMISSION' && origId) {
+                        const subTarget = await db.collection('onboarding_submissions').doc(origId).get();
+                        if (subTarget.exists) {
+                            await performHardDelete(subTarget, 'onboarding_submissions', true);
+                        } else {
+                            await bucket.deleteFiles({ prefix: `onboarding/${origId}/`, force: true }).catch(() => {});
+                        }
+                    } else if (iType === 'STAFF' && origId) {
+                        const [saSnap, stSnap, uSnap] = await Promise.all([
+                            db.collection('staff_accounts').doc(origId).get(),
+                            db.collection('staff').doc(origId).get(),
+                            db.collection('users').doc(origId).get()
+                        ]);
+                        const roleVal = innerData.roleId || saSnap.data()?.roleId || '';
+                        if (!SUPER_ADMIN_ROLE_IDS.has(roleVal)) {
+                            await admin.auth().deleteUser(origId).catch(() => {});
+                        }
+                        if (saSnap.exists) await saSnap.ref.delete().catch(() => {});
+                        if (stSnap.exists) await stSnap.ref.delete().catch(() => {});
+                        if (uSnap.exists) await uSnap.ref.delete().catch(() => {});
+                    } else if (iType === 'VACANCY' && origId) {
+                        await db.collection('vacancies').doc(origId).delete().catch(() => {});
+                    } else if (iType === 'INVITE' && origId) {
+                        await db.collection('referral_invites').doc(origId).delete().catch(() => {});
+                    } else if (iType === 'SITE' && origId) {
+                        const vacSnap = await db.collection('vacancies').where('siteId', '==', origId).where('isDeleted', '==', true).get();
+                        await Promise.all(vacSnap.docs.map(v => v.ref.delete().catch(() => {})));
+                        await bucket.deleteFiles({ prefix: `site_assets/${origId}/`, force: true }).catch(() => {});
+                    }
+                } catch (purgeErr) {
+                    console.warn(`[CRON] Non-fatal error purging recycle_bin item ${binDoc.id} (${iType}):`, purgeErr.message);
+                }
                 await binDoc.ref.delete().catch(() => {});
                 deletedCount++;
             }
         }
 
         // Check portal config setting: autoDeleteAbandonedSubmissions
-        const configDoc = await db.collection('settings').doc('portal_config').get();
-        const portalCfg = configDoc.exists ? configDoc.data() : {};
         const isAbandonedCleanupEnabled = portalCfg.autoDeleteAbandonedSubmissions === true;
 
         // Query abandoned pending onboarding submissions (>30 days inactive) if enabled in settings
@@ -3144,11 +3729,16 @@ exports.processNoticePeriodExitsCron = onSchedule({
  * Returns: { success: true, submissionId?: string, employeeName: string, legacyData: object }
  */
 exports.claimEmployeeProfile = secureOnCall(async (request) => {
+    if (!request.auth) {
+        throw new functions.https.HttpsError('unauthenticated', 'Authentication session is required to claim an employee profile.');
+    }
     const { employeeId, verificationData } = request.data || {};
     const db = admin.firestore();
 
-    const currentUid = request.auth ? request.auth.uid : null;
-    const currentEmail = (request.auth && request.auth.token) ? (request.auth.token.email || '') : '';
+    const currentUid = request.auth.uid;
+    const token = request.auth.token || {};
+    const isGoogleSession = token.firebase?.sign_in_provider === 'google.com';
+    const currentEmail = (token.email_verified === true && token.email) ? token.email : '';
 
     if (!employeeId || !verificationData) {
         throw new functions.https.HttpsError('invalid-argument', 'Employee ID and verification data are required.');
@@ -3157,27 +3747,9 @@ exports.claimEmployeeProfile = secureOnCall(async (request) => {
     const trimmedId = String(employeeId).trim();
 
     try {
-        // Rate limit: Max 3 attempts per 24 hours per employee ID
-        const isLocked = await checkClaimDailyAttempts(db, trimmedId.toUpperCase());
-        if (isLocked) {
-            throw new functions.https.HttpsError('resource-exhausted', 'Maximum claim attempts (3) exceeded for this ID today. Please try again tomorrow or contact HR.');
-        }
+        await assertPortalWritable(db, false);
 
-        // 2. SECURITY CHECK: Is this Google account already linked to ANY employee or submission?
-        // This prevents one Google account from claiming multiple profiles.
-        if (currentUid) {
-            const [empSnap, subSnap] = await Promise.all([
-                db.collection('employees').where('linkedUid', '==', currentUid).limit(1).get(),
-                db.collection('onboarding_submissions').where('linkedUid', '==', currentUid).limit(1).get()
-            ]);
-
-            if (!empSnap.empty || !subSnap.empty) {
-                // GENERIC MESSAGE: Prevent ID leaking as requested by user
-                throw new functions.https.HttpsError('already-exists', 'This Google account is already associated with an employee profile. Please login to the Main Portal instead.');
-            }
-        }
-
-        // 3. Load the admin's legacy claim configuration
+        // 1. Load admin's legacy claim configuration BEFORE incrementing rate-limit attempts (UDF-AUD-192)
         const configSnap = await db.collection('settings').doc('legacy_claim_config').get();
         if (!configSnap.exists || !configSnap.data().enabled) {
             throw new functions.https.HttpsError('failed-precondition', 'Profile claim feature is currently disabled. Please contact HR.');
@@ -3186,6 +3758,18 @@ exports.claimEmployeeProfile = secureOnCall(async (request) => {
         let metrics = config.verificationMetrics;
         if (!Array.isArray(metrics) || metrics.length === 0) {
             metrics = ['aadhaar', 'dob', 'phone']; // Fallback safe metrics
+        }
+
+        // 2. SECURITY CHECK: Is this verified Google account already linked to ANY employee or submission?
+        if (isGoogleSession && currentUid) {
+            const [empSnap, subSnap] = await Promise.all([
+                db.collection('employees').where('linkedUid', '==', currentUid).limit(1).get(),
+                db.collection('onboarding_submissions').where('linkedUid', '==', currentUid).limit(1).get()
+            ]);
+
+            if (!empSnap.empty || !subSnap.empty) {
+                throw new functions.https.HttpsError('already-exists', 'This Google account is already associated with an employee profile. Please login to the Main Portal instead.');
+            }
         }
 
         const normalize = (s) => String(s || '').replace(/[\s\-\/\.]/g, '').toLowerCase();
@@ -3206,7 +3790,7 @@ exports.claimEmployeeProfile = secureOnCall(async (request) => {
             return null;
         };
 
-        // 4. Find the legacy import record (allows re-claim if interrupted by the same user)
+        // 3. Find the legacy import record BEFORE incrementing rate-limit attempts (UDF-AUD-192)
         const normalizedEmpId = trimmedId.toUpperCase();
         let legacySnap = await db.collection('legacy_employee_imports')
             .where('employeeId', '==', normalizedEmpId)
@@ -3227,12 +3811,23 @@ exports.claimEmployeeProfile = secureOnCall(async (request) => {
         const legacyDoc = legacySnap.docs[0];
         const legacyData = legacyDoc.data();
 
-        // If already claimed, check if it was claimed by someone else
-        if (legacyData.claimed === true && legacyData.claimedByUid && currentUid && legacyData.claimedByUid !== currentUid) {
+        // Check existing claim lock status
+        if (legacyData.claimed === true && legacyData.claimedByUid && legacyData.claimedByUid !== currentUid) {
             throw new functions.https.HttpsError('already-exists', 'This profile has already been claimed by another account. Please contact HR.');
         }
 
-        // 5. Verify ALL enabled metrics
+        // Check daily attempt lock (allows up to 3 failed attempts; 4th is locked — UDF-AUD-17)
+        const attemptsSnap = await db.collection('_auth_attempts').doc(`claim_${normalizedEmpId}`).get();
+        if (attemptsSnap.exists) {
+            const ad = attemptsSnap.data() || {};
+            const nowMs = Date.now();
+            if (ad.lockedUntil && ad.lockedUntil > nowMs) {
+                throw new functions.https.HttpsError('resource-exhausted', 'Maximum claim attempts (3) exceeded for this ID today. Please try again tomorrow or contact HR.');
+            }
+        }
+
+        // 4. Verify ALL enabled metrics without leaking which single metric failed (no field oracle — UDF-AUD-17)
+        let allMetricsMatch = true;
         for (const metric of metrics) {
             let storedValue = '';
             if (metric === 'phone') storedValue = legacyData.phoneNumber;
@@ -3248,7 +3843,7 @@ exports.claimEmployeeProfile = secureOnCall(async (request) => {
                 console.warn(`[LEGACY] Missing metric ${metric} in stored record for ${trimmedId}. Failing closed for security (Finding 42).`);
                 throw new functions.https.HttpsError(
                     'failed-precondition',
-                    `Your legacy profile record is missing ${metric} verification data. For your security, please contact HR to claim your account.`
+                    'Your legacy profile record is missing required verification data. For your security, please contact HR to claim your account.'
                 );
             }
 
@@ -3256,43 +3851,56 @@ exports.claimEmployeeProfile = secureOnCall(async (request) => {
                 const sYMD = parseDateToYMD(storedValue);
                 const pYMD = parseDateToYMD(providedValue);
                 if (!sYMD || !pYMD || sYMD !== pYMD) {
-                    throw new functions.https.HttpsError('permission-denied', `Verification failed. The ${metric} you entered does not match our records.`);
+                    allMetricsMatch = false;
                 }
             } else if (metric === 'bankAccount') {
-                // Support both full account number and last 4 digits (UDF-AUD-51)
                 const normStored = normalize(storedValue);
                 const normProvided = normalize(providedValue);
                 const isMatch = normStored === normProvided || (normProvided.length >= 4 && normStored.endsWith(normProvided));
                 if (!isMatch) {
-                    throw new functions.https.HttpsError('permission-denied', 'Verification failed. The Bank Account details you entered do not match our records.');
+                    allMetricsMatch = false;
                 }
             } else if (!providedValue || normalize(storedValue) !== normalize(providedValue)) {
-                throw new functions.https.HttpsError('permission-denied', `Verification failed. The ${metric} you entered does not match our records.`);
+                allMetricsMatch = false;
             }
         }
 
-        // Clear daily failed attempts counter upon successful verification
-        await clearClaimDailyAttempts(db, trimmedId.toUpperCase());
+        if (!allMetricsMatch) {
+            const isLockedNow = await checkClaimDailyAttempts(db, normalizedEmpId);
+            if (isLockedNow) {
+                throw new functions.https.HttpsError('resource-exhausted', 'Maximum claim attempts (3) exceeded for this ID today. Please try again tomorrow or contact HR.');
+            }
+            throw new functions.https.HttpsError('permission-denied', 'Verification failed. One or more entered details do not match our records.');
+        }
 
-        // 6. Link verified legacy record to current Google account
+        // Clear daily failed attempts counter upon successful verification
+        await clearClaimDailyAttempts(db, normalizedEmpId);
+
+        // 5. Record claim initiation WITHOUT marking claimed: true prematurely before /join submission (UDF-AUD-51)
+        const existingSubSnap = await db.collection('onboarding_submissions')
+            .where('employeeId', '==', normalizedEmpId)
+            .limit(1)
+            .get();
+        const submissionId = existingSubSnap.empty ? null : existingSubSnap.docs[0].id;
+        const tokenUid = submissionId || normalizedEmpId;
+
         await legacyDoc.ref.update({
-            claimed: true,
-            claimedAt: new Date().toISOString(),
+            claimInitiatedAt: new Date().toISOString(),
+            claimSessionUid: tokenUid,
             claimedByUid: currentUid || '',
             linkedEmail: currentEmail || ''
         });
 
-        // 7. Check if there's an existing onboarding_submissions record for this legacy ID
-        const existingSubSnap = await db.collection('onboarding_submissions')
-            .where('employeeId', '==', trimmedId)
-            .limit(1)
-            .get();
-        const submissionId = existingSubSnap.empty ? null : existingSubSnap.docs[0].id;
+        console.log(`[LEGACY] Profile ${trimmedId} identity verified for UID ${currentUid}`);
 
-        console.log(`[LEGACY] Profile ${trimmedId} claimed and linked to UID ${currentUid}`);
-
-        const tokenUid = submissionId || trimmedId;
-        const customToken = await admin.auth().createCustomToken(tokenUid, { portal: 'employee', portalType: 'employee', authProvider: 'google' });
+        // Mint custom token without spoofing authProvider: 'google' for non-Google callers (UDF-AUD-17)
+        const customToken = await admin.auth().createCustomToken(tokenUid, {
+            portal: 'employee',
+            portalType: 'employee',
+            authProvider: isGoogleSession ? 'google' : 'legacy_claim',
+            isLegacyClaim: true,
+            ...(isGoogleSession && currentEmail ? { verifiedGoogleEmail: currentEmail } : {})
+        });
 
         return {
             success: true,
@@ -3339,22 +3947,10 @@ exports.getSystemMetrics = secureOnCall(async (request) => {
     const token = request.auth.token || {};
 
     try {
-        // Authenticate admin check - strictly SuperAdmin for system-wide infrastructure metrics
-        let isAdmin = token.isSuperAdmin === true || token.roleId === 'role-super-admin';
-        if (!isAdmin) {
-            const [adminSnap, staffSnap] = await Promise.all([
-                db.collection('users').doc(callerUid).get(),
-                db.collection('staff_accounts').doc(callerUid).get()
-            ]);
-            const adminDoc = adminSnap.exists ? adminSnap.data() : null;
-            const staffDoc = staffSnap.exists ? staffSnap.data() : null;
-            const isSuperFromAdmin = adminDoc && adminDoc.isDisabled !== true && adminDoc.isActive !== false && (adminDoc.roleId === 'role-super-admin' || adminDoc.type === 'Admin');
-            const isSuperFromStaff = staffDoc && staffDoc.isDisabled !== true && staffDoc.isActive !== false && staffDoc.roleId === 'role-super-admin';
-            isAdmin = !!(isSuperFromAdmin || isSuperFromStaff);
-        }
-        
-        if (!isAdmin) {
-            throw new functions.https.HttpsError('permission-denied', 'Access denied. Administrator privileges required.');
+        // Strictly SuperAdmin via live Firestore authorization (remove type === 'Admin')
+        const authz = await resolveStaffAuthz(db, callerUid, token);
+        if (!authz.isSuperAdmin) {
+            throw new functions.https.HttpsError('permission-denied', 'Access denied. Super Administrator privileges required.');
         }
 
         // Obtain GCP Google Auth client for Stackdriver Monitoring
@@ -3457,12 +4053,12 @@ exports.getSystemMetrics = secureOnCall(async (request) => {
             writes: writes || 0,
             deletes: deletes || 0,
             storageBytes: storageBytes || 0,
-            storageUploads: Math.round((writes || 0) * 0.1),
-            storageDownloads: Math.round((reads || 0) * 0.15),
+            storageUploads: null,
+            storageDownloads: null,
             storageEgress: egress || 0,
             invocations: executions || 0,
-            buildMinutes: 0,
-            containerStorage: storageBytes || 0
+            buildMinutes: null,
+            containerStorage: null
         };
 
     } catch (error) {
@@ -3472,46 +4068,36 @@ exports.getSystemMetrics = secureOnCall(async (request) => {
     }
 });
 
-// Secure check for employee status during Forgot Password flow with IP rate-limiting (Finding 3)
+// Secure check for employee status during Forgot Password flow with distributed Firestore rate-limiting (Finding 3 / UDF-AUD-331)
 exports.checkForgotPasswordEmployeeStatus = secureOnCall(async (request) => {
-    const rawReq = request.rawRequest;
-    const clientIp = (rawReq && (rawReq.ip || rawReq.connection?.remoteAddress)) || 'unknown-client';
-    const cleanIp = typeof clientIp === 'string' ? clientIp.split(',')[0].trim() : 'unknown-client';
+    const db = admin.firestore();
+    const cleanIp = resolveClientIp(request);
 
-    if (!checkLookupRateLimit(cleanIp)) {
+    const rl = await checkDistributedRateLimit(db, `forgot_${cleanIp}`, 10, 60 * 1000);
+    if (!rl.allowed) {
         console.warn(`[checkForgotPasswordEmployeeStatus] Rate limit exceeded for IP: ${cleanIp}`);
         throw new functions.https.HttpsError('resource-exhausted', 'Too many lookup requests. Please wait a minute before trying again.');
     }
 
     const { employeeId } = request.data || {};
-    if (!employeeId) {
+    if (!employeeId || typeof employeeId !== 'string') {
         throw new functions.https.HttpsError('invalid-argument', 'Missing employeeId');
     }
 
     try {
-        const db = admin.firestore();
         const trimmedId = employeeId.trim().toUpperCase();
-        let empDoc = await db.collection('employees').doc(trimmedId).get();
-        
-        if (!empDoc.exists) {
-            const querySnap = await db.collection('employees').where('employeeId', '==', trimmedId).limit(1).get();
-            if (!querySnap.empty) {
-                empDoc = querySnap.docs[0];
-            }
+        const empDoc = await resolveEmployeeDocAdmin(db, trimmedId);
+
+        if (!empDoc || !empDoc.exists) {
+            return { exists: false, isActive: false };
         }
 
-        if (!empDoc.exists) {
-            return { exists: false };
-        }
-
-        const data = empDoc.data();
-        // Return only safe flags to client
+        const data = empDoc.data() || {};
+        const isEligible = data.isActive !== false && data.isRelieved !== true && data.isDisabled !== true && data.status !== 'Relieved';
+        // Return minimized boolean status only; omit needsProfileCompletion / securityQuestion oracle (UDF-AUD-331)
         return {
             exists: true,
-            isActive: data.isActive !== false,
-            needsProfileCompletion: data.needsProfileCompletion || false,
-            hasSecurityQuestion: !!(data.securityQuestion || data.passwordResetQuestion),
-            securityQuestion: data.securityQuestion || data.passwordResetQuestion || "What is your primary identification number (last 4 digits)?"
+            isActive: isEligible
         };
     } catch (error) {
         console.error('checkForgotPasswordEmployeeStatus failed:', error);
@@ -3519,14 +4105,12 @@ exports.checkForgotPasswordEmployeeStatus = secureOnCall(async (request) => {
     }
 });
 
-
-
 exports.resolveUsernameToEmail = secureOnCall(async (request) => {
-    const rawReq = request.rawRequest;
-    const clientIp = (rawReq && (rawReq.headers['x-forwarded-for'] || rawReq.ip || rawReq.connection?.remoteAddress)) || 'unknown-client';
-    const cleanIp = typeof clientIp === 'string' ? clientIp.split(',')[0].trim() : 'unknown-client';
+    const db = admin.firestore();
+    const cleanIp = resolveClientIp(request);
 
-    if (!checkLookupRateLimit(cleanIp)) {
+    const rl = await checkDistributedRateLimit(db, `resolve_${cleanIp}`, 10, 60 * 1000);
+    if (!rl.allowed) {
         console.warn(`[resolveUsernameToEmail] Rate limit exceeded for IP: ${cleanIp}`);
         throw new functions.https.HttpsError('resource-exhausted', 'Too many lookup requests. Please wait a minute before trying again.');
     }
@@ -3536,78 +4120,48 @@ exports.resolveUsernameToEmail = secureOnCall(async (request) => {
         throw new functions.https.HttpsError('invalid-argument', 'Missing or invalid username');
     }
 
-    const db = admin.firestore();
     const cleanUsername = username.trim();
     const lowerUsername = cleanUsername.toLowerCase();
+
+    const isStaffEnabled = (data = {}) => data.isDisabled !== true && data.isActive !== false;
 
     try {
         let foundEmail = null;
 
         if (portalType === 'management') {
-            // 1. Check staff_accounts (usernameLower and username)
-            let staffAccSnap = await db.collection('staff_accounts')
-                .where('usernameLower', '==', lowerUsername)
-                .limit(1).get();
-            if (staffAccSnap.empty) {
-                staffAccSnap = await db.collection('staff_accounts')
-                    .where('username', 'in', [cleanUsername, lowerUsername])
-                    .limit(1).get();
-            }
-            if (!staffAccSnap.empty) {
-                const data = staffAccSnap.docs[0].data();
-                if (data.isActive !== false) {
-                    foundEmail = data.email;
+            for (const colName of ['staff_accounts', 'staff', 'users']) {
+                if (foundEmail) break;
+                let snap = await db.collection(colName).where('usernameLower', '==', lowerUsername).limit(1).get();
+                if (snap.empty) {
+                    snap = await db.collection(colName).where('username', 'in', [cleanUsername, lowerUsername]).limit(1).get();
                 }
-            }
-
-            // 2. Check staff collection
-            if (!foundEmail) {
-                let staffSnap = await db.collection('staff')
-                    .where('usernameLower', '==', lowerUsername)
-                    .limit(1).get();
-                if (staffSnap.empty) {
-                    staffSnap = await db.collection('staff')
-                        .where('username', 'in', [cleanUsername, lowerUsername])
-                        .limit(1).get();
-                }
-                if (!staffSnap.empty) {
-                    const data = staffSnap.docs[0].data();
-                    if (data.isActive !== false) {
+                if (!snap.empty) {
+                    const data = snap.docs[0].data() || {};
+                    if (isStaffEnabled(data)) {
                         foundEmail = data.email;
                     }
                 }
             }
 
-            // 3. Check users collection
+            // Paginated legacy scan without 100-doc silent ceiling (UDF-AUD-243)
             if (!foundEmail) {
-                let usersSnap = await db.collection('users')
-                    .where('usernameLower', '==', lowerUsername)
-                    .limit(1).get();
-                if (usersSnap.empty) {
-                    usersSnap = await db.collection('users')
-                        .where('username', 'in', [cleanUsername, lowerUsername])
-                        .limit(1).get();
-                }
-                if (!usersSnap.empty) {
-                    const data = usersSnap.docs[0].data();
-                    if (data.isActive !== false) {
-                        foundEmail = data.email;
-                    }
-                }
-            }
-
-            // 4. Case-insensitive fallback scan for existing legacy staff accounts
-            if (!foundEmail) {
-                const [allStaffAccs, allStaff, allUsers] = await Promise.all([
-                    db.collection('staff_accounts').limit(100).get(),
-                    db.collection('staff').limit(100).get(),
-                    db.collection('users').limit(100).get()
-                ]);
-                for (const docSnap of [...allStaffAccs.docs, ...allStaff.docs, ...allUsers.docs]) {
-                    const data = docSnap.data();
-                    if (data.isActive !== false && data.username && String(data.username).trim().toLowerCase() === lowerUsername) {
-                        foundEmail = data.email;
-                        break;
+                for (const colName of ['staff_accounts', 'staff', 'users']) {
+                    if (foundEmail) break;
+                    let lastDoc = null;
+                    for (let page = 0; page < 10; page++) {
+                        let q = db.collection(colName).orderBy(admin.firestore.FieldPath.documentId()).limit(250);
+                        if (lastDoc) q = q.startAfter(lastDoc);
+                        const pageSnap = await q.get();
+                        if (pageSnap.empty) break;
+                        for (const docSnap of pageSnap.docs) {
+                            const data = docSnap.data() || {};
+                            if (isStaffEnabled(data) && data.username && String(data.username).trim().toLowerCase() === lowerUsername) {
+                                foundEmail = data.email;
+                                break;
+                            }
+                        }
+                        if (foundEmail || pageSnap.size < 250) break;
+                        lastDoc = pageSnap.docs[pageSnap.docs.length - 1];
                     }
                 }
             }
@@ -3621,8 +4175,8 @@ exports.resolveUsernameToEmail = secureOnCall(async (request) => {
                     .limit(1).get();
             }
             if (!empSnap.empty) {
-                const data = empSnap.docs[0].data();
-                if (data.isActive !== false && data.isRelieved !== true) {
+                const data = empSnap.docs[0].data() || {};
+                if (data.isActive !== false && data.isRelieved !== true && data.isDisabled !== true) {
                     foundEmail = data.email;
                 }
             }
@@ -3638,8 +4192,7 @@ exports.resolveUsernameToEmail = secureOnCall(async (request) => {
     }
 });
 
-
-// Secure server-side referral counter increments with IP rate-limiting (Finding 2)
+// Secure server-side referral counter increments with distributed IP rate-limiting (Finding 2 / UDF-AUD-12)
 exports.recordReferralMetricServer = secureOnCall(async (request) => {
     const { refId, metric } = request.data || {};
     if (!refId || typeof refId !== 'string' || !metric || typeof metric !== 'string') {
@@ -3656,20 +4209,24 @@ exports.recordReferralMetricServer = secureOnCall(async (request) => {
         throw new functions.https.HttpsError('unauthenticated', 'Authentication required to record referral join.');
     }
 
-    const rawReq = request.rawRequest;
-    const clientIp = (rawReq && (rawReq.headers['x-forwarded-for'] || rawReq.ip || rawReq.connection?.remoteAddress)) || 'unknown-client';
-    const cleanIp = typeof clientIp === 'string' ? clientIp.split(',')[0].trim() : 'unknown-client';
+    const db = admin.firestore();
+    const cleanIp = resolveClientIp(request);
 
-    if (!checkLookupRateLimit(cleanIp)) {
+    const rl = await checkDistributedRateLimit(db, `ref_${cleanIp}_${metric}`, 20, 60 * 1000);
+    if (!rl.allowed) {
         throw new functions.https.HttpsError('resource-exhausted', 'Rate limit exceeded. Please wait a moment.');
     }
 
     try {
-        const db = admin.firestore();
         const docRef = db.collection('referral_invites').doc(refId.trim());
         const docSnap = await docRef.get();
         if (!docSnap.exists) {
             throw new functions.https.HttpsError('not-found', 'Referral invite not found.');
+        }
+
+        const invData = docSnap.data() || {};
+        if (invData.isDeleted === true || invData.status !== 'Active') {
+            throw new functions.https.HttpsError('failed-precondition', 'Referral invite is no longer active.');
         }
 
         let updateData = {};
@@ -3789,8 +4346,10 @@ exports.getUploadUrl = secureOnCall(async (request) => {
         throw new functions.https.HttpsError('unauthenticated', 'You must be logged in to upload files.');
     }
 
-    const { context, storagePath, contentType, fileSize } = request.data;
+    const { context, storagePath, contentType, fileSize, correctionToken, correctionSessionToken } = request.data || {};
     const uid = request.auth.uid;
+    const token = request.auth.token || {};
+    const verifiedEmail = (token.email_verified === true && token.email) ? token.email.toLowerCase().trim() : '';
 
     // ── Input Validation ──────────────────────────────────────────────────────
     if (!context || !storagePath || !contentType) {
@@ -3838,11 +4397,17 @@ exports.getUploadUrl = secureOnCall(async (request) => {
     const db = admin.firestore();
     let isAuthorized = false;
 
+    const getDocSites = (d = {}) => Array.from(new Set([
+        d.currentSiteId,
+        d.siteId,
+        ...(Array.isArray(d.assignedSiteIds) ? d.assignedSiteIds : [])
+    ].filter(Boolean)));
+
     try {
         // ── CONTEXT: onboarding ───────────────────────────────────────────────
         // Applicant uploading their own joining form documents
         if (context === 'onboarding') {
-            const pathParts = storagePath.split('/');
+            const pathParts = normalizedPath.split('/');
             const folderName = pathParts[1]; // e.g. "UDF-202410-0042" or a UID
 
             if (!folderName) throw new functions.https.HttpsError('invalid-argument', 'Invalid onboarding path.');
@@ -3860,7 +4425,7 @@ exports.getUploadUrl = secureOnCall(async (request) => {
                         d.activeSessionUid === uid ||
                         d.uid === uid ||
                         d.linkedUid === uid ||
-                        (request.auth.token.email && d.ownerEmail === request.auth.token.email)
+                        (verifiedEmail && d.ownerEmail && d.ownerEmail.toLowerCase().trim() === verifiedEmail)
                     ) {
                         isAuthorized = true;
                     }
@@ -3875,68 +4440,82 @@ exports.getUploadUrl = secureOnCall(async (request) => {
                             s.ownerUid === uid ||
                             s.linkedUid === uid ||
                             s.uid === uid ||
-                            (request.auth.token.email && s.linkedGoogleEmail === request.auth.token.email)
+                            (verifiedEmail && s.linkedGoogleEmail && s.linkedGoogleEmail.toLowerCase().trim() === verifiedEmail)
                         ) {
                             isAuthorized = true;
                         }
                     }
                 }
 
-                // Check 4: Data Correction Token
-                if (!isAuthorized) {
-                    const crDoc = await db.collection('correction_requests').doc(folderName).get();
-                    if (crDoc.exists && crDoc.data().status === 'pending') {
+                // Check 4: Verified HMAC Data Correction Session (UDF-AUD-05 / UDF-AUD-172)
+                if (!isAuthorized && correctionToken && correctionSessionToken) {
+                    const hmacRes = await verifyCorrectionSessionHmac(db, correctionToken, correctionSessionToken, [folderName]);
+                    if (hmacRes.valid) {
                         isAuthorized = true;
-                    } else {
-                        const [subSnap, empSnap] = await Promise.all([
-                            db.collection('onboarding_submissions').doc(folderName).get(),
-                            db.collection('employees').doc(folderName).get()
-                        ]);
-                        const activeToken = (subSnap.exists && subSnap.data().activeCorrectionToken) || (empSnap.exists && empSnap.data().activeCorrectionToken);
-                        if (activeToken) {
-                            const tokenDoc = await db.collection('correction_requests').doc(activeToken).get();
-                            if (tokenDoc.exists && tokenDoc.data().status === 'pending') {
-                                isAuthorized = true;
-                            }
-                        }
                     }
                 }
             }
         }
 
         // ── CONTEXT: employee ─────────────────────────────────────────────────
-        // Logged-in employee uploading their own documents (profile photo, requests)
+        // Logged-in employee uploading their own documents or authorized branch staff
         else if (context === 'employee') {
-            const pathParts = storagePath.split('/');
+            const pathParts = normalizedPath.split('/');
             const employeeId = pathParts[1]; // e.g. employees/{employeeId}/...
 
             if (!employeeId) throw new functions.https.HttpsError('invalid-argument', 'Invalid employee path.');
 
-            // Allow if caller is Admin or SuperAdmin
-            if (request.auth.token && (request.auth.token.isAdmin || request.auth.token.isSuperAdmin)) {
-                isAuthorized = true;
-            } else if (employeeId === uid) {
+            if (employeeId === uid) {
                 isAuthorized = true;
             } else {
-                // Check employee record for linked UID by doc ID
-                let empDoc = await db.collection('employees').doc(employeeId).get();
-                if (!empDoc.exists) {
-                    const snap = await db.collection('employees').where('employeeId', '==', employeeId).limit(1).get();
-                    if (!snap.empty) {
-                        empDoc = snap.docs[0];
-                    } else {
-                        const snap2 = await db.collection('employees').where('portalId', '==', employeeId).limit(1).get();
-                        if (!snap2.empty) empDoc = snap2.docs[0];
-                    }
-                }
-                if (empDoc.exists) {
+                const empDoc = await resolveEmployeeDocAdmin(db, employeeId);
+                if (empDoc && empDoc.exists) {
                     const e = empDoc.data();
                     if (e.linkedUid === uid || e.uid === uid || e.ownerUid === uid || e.portalId === uid || e.employeeId === uid || empDoc.id === uid) {
                         isAuthorized = true;
-                    } else if (e.activeCorrectionToken) {
-                        const tokenDoc = await db.collection('correction_requests').doc(e.activeCorrectionToken).get();
-                        if (tokenDoc.exists && tokenDoc.data().status === 'pending') {
+                    } else if (correctionToken && correctionSessionToken) {
+                        const hmacRes = await verifyCorrectionSessionHmac(
+                            db,
+                            correctionToken,
+                            correctionSessionToken,
+                            [employeeId, empDoc.id, e.employeeId, e.portalId].filter(Boolean)
+                        );
+                        if (hmacRes.valid) {
                             isAuthorized = true;
+                        }
+                    }
+                } else if (correctionToken && correctionSessionToken) {
+                    const hmacRes = await verifyCorrectionSessionHmac(db, correctionToken, correctionSessionToken, [employeeId]);
+                    if (hmacRes.valid) {
+                        isAuthorized = true;
+                    }
+                }
+
+                // Authorized active staff fallback using live Firestore authorization & site scoping (UDF-AUD-462)
+                if (!isAuthorized) {
+                    const authz = await resolveStaffAuthz(db, uid, token, { allowEmployee: true, includeSupervisorSites: true });
+                    if (authz.isSuperAdmin) {
+                        isAuthorized = true;
+                    } else if (authz.isActiveStaff) {
+                        const hasGlobal = authz.permissions.includes('EMPLOYEES_VIEW_SCOPE_ALL') ||
+                            authz.permissions.includes('SUBMISSIONS_VIEW_SCOPE_ALL') ||
+                            authz.permissions.includes('MANAGE_SITES') ||
+                            authz.permissions.includes('MANAGE_ALL_SITES');
+                        if (hasGlobal) {
+                            isAuthorized = true;
+                        } else if (empDoc && empDoc.exists) {
+                            const docSites = getDocSites(empDoc.data());
+                            if (docSites.some(sid => authz.sitesManaged.includes(sid))) {
+                                isAuthorized = true;
+                            }
+                        } else {
+                            const subSnap = await resolveSubmissionDocAdmin(db, employeeId, employeeId);
+                            if (subSnap && subSnap.exists) {
+                                const docSites = getDocSites(subSnap.data());
+                                if (docSites.some(sid => authz.sitesManaged.includes(sid))) {
+                                    isAuthorized = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -3944,47 +4523,58 @@ exports.getUploadUrl = secureOnCall(async (request) => {
         }
 
         // ── CONTEXT: profile ──────────────────────────────────────────────────
-        // Employee uploading their profile photo
+        // Employee or staff uploading their profile photo (UDF-AUD-462)
         else if (context === 'profile') {
-            const pathParts = storagePath.split('/');
+            const pathParts = normalizedPath.split('/');
             const employeeId = pathParts[1];
 
             if (!employeeId) throw new functions.https.HttpsError('invalid-argument', 'Invalid profile path.');
 
             if (employeeId === uid) {
                 isAuthorized = true;
-            } else if (request.auth.token && (request.auth.token.isSuperAdmin === true || request.auth.token.isAdmin === true)) {
-                isAuthorized = true;
             } else {
-                // Check staff_accounts (UDF-AUD-15)
+                // Check active staff_accounts ownership with verified email (UDF-AUD-462)
                 const staffCheck = await db.collection('staff_accounts').doc(employeeId).get();
                 if (staffCheck.exists) {
                     const sData = staffCheck.data() || {};
                     if (
-                        (sData.email && request.auth.token.email && sData.email.toLowerCase() === request.auth.token.email.toLowerCase()) ||
-                        sData.uid === uid ||
-                        sData.userId === uid ||
-                        staffCheck.id === uid
+                        sData.isDisabled !== true &&
+                        sData.isActive !== false &&
+                        (
+                            (verifiedEmail && sData.email && sData.email.toLowerCase().trim() === verifiedEmail) ||
+                            sData.uid === uid ||
+                            sData.userId === uid ||
+                            staffCheck.id === uid
+                        )
                     ) {
                         isAuthorized = true;
                     }
                 }
 
-                if (!isAuthorized) {
-                    let empDoc = await db.collection('employees').doc(employeeId).get();
-                    if (!empDoc.exists) {
-                        const snap = await db.collection('employees').where('employeeId', '==', employeeId).limit(1).get();
-                        if (!snap.empty) {
-                            empDoc = snap.docs[0];
-                        } else {
-                            const snap2 = await db.collection('employees').where('portalId', '==', employeeId).limit(1).get();
-                            if (!snap2.empty) empDoc = snap2.docs[0];
-                        }
+                const empDoc = !isAuthorized ? await resolveEmployeeDocAdmin(db, employeeId) : null;
+                if (!isAuthorized && empDoc && empDoc.exists) {
+                    const e = empDoc.data();
+                    if (e.linkedUid === uid || e.uid === uid || e.portalId === uid || e.employeeId === uid || empDoc.id === uid) {
+                        isAuthorized = true;
                     }
-                    if (empDoc && empDoc.exists) {
-                        const e = empDoc.data();
-                        if (e.linkedUid === uid || e.uid === uid || e.portalId === uid || e.employeeId === uid || empDoc.id === uid) {
+                }
+
+                // Live Firestore admin/branch-staff check (UDF-AUD-462)
+                if (!isAuthorized) {
+                    const authz = await resolveStaffAuthz(db, uid, token, { allowEmployee: true, includeSupervisorSites: true });
+                    if (authz.isSuperAdmin) {
+                        isAuthorized = true;
+                    } else if (authz.isActiveStaff) {
+                        const hasGlobal = authz.permissions.includes('EMPLOYEES_VIEW_SCOPE_ALL') ||
+                            authz.permissions.includes('MANAGE_STAFF') ||
+                            authz.permissions.includes('MANAGE_ALL_SITES');
+                        if (hasGlobal) {
                             isAuthorized = true;
+                        } else if (empDoc && empDoc.exists) {
+                            const docSites = getDocSites(empDoc.data());
+                            if (docSites.some(sid => authz.sitesManaged.includes(sid))) {
+                                isAuthorized = true;
+                            }
                         }
                     }
                 }
@@ -3992,84 +4582,73 @@ exports.getUploadUrl = secureOnCall(async (request) => {
         }
 
         // ── CONTEXT: admin ────────────────────────────────────────────────────
-        // Admin uploading documents (BGV certs, employee docs, public assets) (UDF-AUD-234)
+        // Admin uploading documents (BGV certs, employee docs, public assets) (UDF-AUD-234 / UDF-AUD-07)
         else if (context === 'admin') {
-            const isSuperAdmin = request.auth.token && (request.auth.token.isSuperAdmin === true || request.auth.token.roleId === 'role-super-admin' || request.auth.token.roleId === 'super-admin');
+            const authz = await resolveStaffAuthz(db, uid, token, { includeSupervisorSites: true });
+            const isSuperAdmin = authz.isSuperAdmin;
+            const permissions = authz.permissions;
+
             if (isSuperAdmin) {
                 isAuthorized = true;
-            } else {
-                const permissions = Array.isArray(request.auth.token?.permissions) ? request.auth.token.permissions : [];
-                // If uploading to public/* assets, require MANAGE_SYSTEM or MANAGE_WEBSITE
-                if (storagePath.startsWith('public/')) {
-                    if (permissions.includes('MANAGE_SYSTEM') || permissions.includes('MANAGE_WEBSITE')) {
-                        isAuthorized = true;
+            } else if (normalizedPath.startsWith('public/')) {
+                if (permissions.includes('MANAGE_SYSTEM') || permissions.includes('MANAGE_WEBSITE')) {
+                    isAuthorized = true;
+                }
+            } else if (normalizedPath.startsWith('employees/')) {
+                const pathParts = normalizedPath.split('/');
+                const targetEmpId = pathParts[1];
+                const subFolder = pathParts[2] || '';
+
+                if (authz.isBgvVendor) {
+                    // Vendors may only upload to /bgv/ subfolder for their strictly assigned BGV cases
+                    if (subFolder === 'bgv') {
+                        const bgvSnap = await db.collection('bgv_records').where('employeeId', '==', targetEmpId).limit(5).get();
+                        for (const d of bgvSnap.docs) {
+                            const bgvData = d.data() || {};
+                            const staffNameLower = (authz.name || '').toLowerCase().trim();
+                            const bgvVendorName = (bgvData.vendorName || '').toLowerCase().trim();
+                            if (bgvData.vendorId === uid || (bgvVendorName && staffNameLower && bgvVendorName === staffNameLower)) {
+                                isAuthorized = true;
+                                break;
+                            }
+                        }
                     }
-                } else if (storagePath.startsWith('employees/')) {
-                    const pathParts = storagePath.split('/');
-                    const targetEmpId = pathParts[1];
-                    const subFolder = pathParts[2] || '';
-
-                    // Resolve caller staff doc
-                    const [staffSnap, saSnap] = await Promise.all([
-                        db.collection('staff').doc(uid).get(),
-                        db.collection('staff_accounts').doc(uid).get()
-                    ]);
-                    const staffDoc = saSnap.exists ? saSnap.data() : (staffSnap.exists ? staffSnap.data() : null);
-                    if (staffDoc && staffDoc.isDisabled !== true && staffDoc.isActive !== false) {
-                        const roleId = staffDoc.roleId || '';
-                        const isVendor = roleId === 'role-bgv-vendor' || permissions.includes('BGV_VENDOR');
-
-                        if (isVendor) {
-                            // Vendors may only upload to /bgv/ subfolder for their assigned BGV cases
-                            if (subFolder === 'bgv') {
-                                const bgvSnap = await db.collection('bgv_records').where('employeeId', '==', targetEmpId).limit(1).get();
-                                if (!bgvSnap.empty) {
-                                    const bgvData = bgvSnap.docs[0].data();
-                                    const vendorName = (staffDoc.name || staffDoc.username || '').toLowerCase();
-                                    if (
-                                        bgvData.vendorId === uid ||
-                                        (bgvData.vendorName && vendorName && bgvData.vendorName.toLowerCase().includes(vendorName))
-                                    ) {
-                                        isAuthorized = true;
-                                    }
-                                }
+                } else if (authz.isActiveStaff) {
+                    // Staff upload: verify live site scoping or global permissions (including assignedSiteIds)
+                    const hasGlobal = permissions.includes('EMPLOYEES_VIEW_SCOPE_ALL') ||
+                        permissions.includes('BGV_VIEW_SCOPE_ALL') ||
+                        permissions.includes('MANAGE_SITES') ||
+                        permissions.includes('MANAGE_ALL_SITES');
+                    if (hasGlobal) {
+                        isAuthorized = true;
+                    } else {
+                        const empSnap = await resolveEmployeeDocAdmin(db, targetEmpId);
+                        if (empSnap && empSnap.exists) {
+                            const docSites = getDocSites(empSnap.data());
+                            if (docSites.some(sid => authz.sitesManaged.includes(sid))) {
+                                isAuthorized = true;
                             }
                         } else {
-                            // Staff upload: verify site scoping or global permissions
-                            const hasGlobal = permissions.includes('EMPLOYEES_VIEW_SCOPE_ALL') ||
-                                permissions.includes('BGV_VIEW_SCOPE_ALL') ||
-                                permissions.includes('MANAGE_SITES') ||
-                                permissions.includes('MANAGE_ALL_SITES');
-                            if (hasGlobal) {
-                                isAuthorized = true;
-                            } else {
-                                const sitesManaged = Array.isArray(staffDoc.sitesManaged) ? staffDoc.sitesManaged : [];
-                                const empSnap = await resolveEmployeeDocAdmin(db, targetEmpId);
-                                if (empSnap && empSnap.exists) {
-                                    const empData = empSnap.data();
-                                    const empSite = empData.currentSiteId || empData.siteId || '';
-                                    if (empSite && sitesManaged.includes(empSite)) {
-                                        isAuthorized = true;
-                                    }
-                                } else {
-                                    const subSnap = await db.collection('onboarding_submissions').doc(targetEmpId).get();
-                                    if (subSnap.exists) {
-                                        const subSite = subSnap.data().siteId || '';
-                                        if (subSite && sitesManaged.includes(subSite)) {
-                                            isAuthorized = true;
-                                        }
-                                    }
+                            const subSnap = await resolveSubmissionDocAdmin(db, targetEmpId, targetEmpId);
+                            if (subSnap && subSnap.exists) {
+                                const docSites = getDocSites(subSnap.data());
+                                if (docSites.some(sid => authz.sitesManaged.includes(sid))) {
+                                    isAuthorized = true;
                                 }
                             }
                         }
                     }
-                } else {
-                    // Other general admin assets: require explicit system/website/site management permission
-                    const allowedGeneralPrefixes = ['site_assets/', 'blog_assets/', 'portal_assets/'];
-                    const isAllowedPrefix = allowedGeneralPrefixes.some(p => normalizedPath.startsWith(p));
-                    if (isAllowedPrefix && (permissions.includes('MANAGE_SYSTEM') || permissions.includes('MANAGE_WEBSITE') || permissions.includes('MANAGE_SITES') || permissions.includes('SITES_MANAGE'))) {
-                        isAuthorized = true;
-                    }
+                }
+            } else {
+                // Other general admin assets: require explicit asset prefix AND system/website/site permission (UDF-AUD-07)
+                const allowedGeneralPrefixes = ['site_assets/', 'blog_assets/', 'portal_assets/'];
+                const isAllowedPrefix = allowedGeneralPrefixes.some(p => normalizedPath.startsWith(p));
+                if (
+                    isAllowedPrefix &&
+                    authz.isActiveStaff &&
+                    (permissions.includes('MANAGE_SYSTEM') || permissions.includes('MANAGE_WEBSITE') || permissions.includes('MANAGE_SITES') || permissions.includes('SITES_MANAGE'))
+                ) {
+                    isAuthorized = true;
                 }
             }
         }
@@ -4153,12 +4732,13 @@ const computeAndApplyUserClaims = async (uid, resolvedDocId = null, explicitDoc 
     }
 
     if (doc.isDisabled === true || doc.isActive === false) {
-        await admin.auth().setCustomUserClaims(uid, {});
+        await admin.auth().setCustomUserClaims(uid, { isDisabled: true });
+        await admin.auth().revokeRefreshTokens(uid).catch(() => {});
         return { success: true, isAdmin: false, isDisabled: true };
     }
 
     const roleId = doc.roleId || 'none';
-    const isSuperAdmin = roleId === 'role-super-admin' || roleId === 'super-admin' || !!userDoc || doc.type === 'Admin' || (doc.roles && doc.roles.includes('super-admin'));
+    const isSuperAdmin = roleId === 'role-super-admin' || roleId === 'super-admin' || (Array.isArray(doc.roles) && doc.roles.includes('super-admin'));
 
     // Resolve all sites managed
     const sitesManagedSet = new Set(Array.isArray(doc.sitesManaged) ? doc.sitesManaged.filter(Boolean) : []);
@@ -4167,11 +4747,14 @@ const computeAndApplyUserClaims = async (uid, resolvedDocId = null, explicitDoc 
         if (sitesSnap.exists) {
             const data = sitesSnap.data() || {};
             const list = Array.isArray(data.sites) ? data.sites : (Array.isArray(data.sitesList) ? data.sitesList : []);
-            const adminIdentifiers = new Set([uid, finalDocId, doc.id, doc.username, doc.employeeId].filter(Boolean));
+            const adminIdentifiers = new Set([uid, finalDocId, doc.id, doc.username, doc.usernameLower, doc.employeeId].filter(Boolean));
+            const adminLower = new Set(Array.from(adminIdentifiers).map(v => String(v).trim().toLowerCase()));
             for (const s of list) {
                 if (!s || !s.id) continue;
                 const supIds = Array.isArray(s.supervisorIds) ? s.supervisorIds : [];
-                if (adminIdentifiers.has(s.supervisorId) || supIds.some(id => adminIdentifiers.has(id))) {
+                const matched = (s.supervisorId && adminLower.has(String(s.supervisorId).trim().toLowerCase())) ||
+                    supIds.some(id => adminLower.has(String(id).trim().toLowerCase()));
+                if (matched) {
                     sitesManagedSet.add(s.id);
                 }
             }
@@ -4196,47 +4779,59 @@ const computeAndApplyUserClaims = async (uid, resolvedDocId = null, explicitDoc 
         ...Object.keys(permissionOverrides).filter(p => permissionOverrides[p] === true)
     ])];
 
-    // Master permission set checked by firestore.rules
-    // Keeping only rules-relevant permissions prevents breaching Google's 1,000-byte custom claims limit (UDF-AUD-30)
+    // Master permission set checked by firestore.rules (UDF-AUD-30 / UDF-AUD-90 / UDF-AUD-464)
+    // Ordered so high-criticality security/submission/invite permissions come first if claims budget nears 1000 bytes
     const FIRESTORE_RULES_PERMS = new Set([
         'EMPLOYEES_VIEW_SCOPE_ALL', 'SUBMISSIONS_VIEW_SCOPE_ALL', 'LEAVES_VIEW_SCOPE_ALL',
         'ACCOUNT_UPDATES_VIEW_SCOPE_ALL', 'RESIGNATIONS_VIEW_SCOPE_ALL', 'DISCIPLINE_VIEW_SCOPE_ALL',
-        'MANAGE_SITES', 'MANAGE_ALL_SITES', 'SITES_MANAGE', 'SITES_EDIT_INFO', 'SITES_DELETE',
-        'SUBMISSIONS_APPROVE', 'SUBMISSIONS_REJECT', 'SUBMISSIONS_ADD_COMMENTS', 'SUBMISSIONS_EDIT_COMMENTS',
-        'SUBMISSIONS_REVERT_DECISION', 'SUBMISSIONS_CREATE_CORRECTION_LINK', 'SUBMISSIONS_VIEW_CORRECTION_LINKS', 'SUBMISSIONS_ASSIGN_EMPLOYEE_ID',
+        'BGV_VIEW_SCOPE_ALL', 'GRIEVANCES_VIEW_SCOPE_ALL',
+        'MANAGE_ROLES', 'MANAGE_STAFF', 'MANAGE_SYSTEM', 'MANAGE_WORKFLOWS', 'MANAGE_FORMS', 'MANAGE_FORM_SECTIONS', 'SYSTEM_SYNC_DRIVE_SHEETS',
+        'MANAGE_ALL_SITES', 'MANAGE_SITES', 'SITES_MANAGE', 'SITES_EDIT_INFO', 'SITES_DELETE',
+        'SUBMISSIONS_VIEW', 'SUBMISSIONS_PREVIEW_DOCS', 'SUBMISSIONS_APPROVE', 'SUBMISSIONS_REJECT',
+        'SUBMISSIONS_ADD_COMMENTS', 'SUBMISSIONS_EDIT_COMMENTS', 'SUBMISSIONS_REVERT_DECISION',
+        'SUBMISSIONS_CREATE_CORRECTION_LINK', 'SUBMISSIONS_VIEW_CORRECTION_LINKS', 'SUBMISSIONS_ASSIGN_EMPLOYEE_ID',
         'DELETE_SUBMISSION', 'DELETE_EMPLOYEE', 'EMPLOYEES_IMPORT',
         'EMPLOYEES_MANAGE_DEPLOYMENTS', 'EMPLOYEES_MANAGE_CLIENT_IDS', 'EMPLOYEES_REQUEST_CORRECTION', 'EMPLOYEES_CREATE_CORRECTION_LINK',
         'EMPLOYEES_MARK_PROFILE_COMPLETE', 'EMPLOYEES_TAB_RECYCLE_BIN', 'EMPLOYEES_CORRECT_ID',
-        'LEAVES_APPROVE', 'LEAVES_DELETE', 'LEAVES_MANAGE_BALANCES',
-        'MANAGE_LEAVE_TYPES', 'ACCOUNT_UPDATES_APPROVE', 'ACCOUNT_UPDATES_DELETE', 'RESIGNATIONS_APPROVE',
-        'RESIGNATIONS_DELETE', 'MANAGE_SYSTEM', 'MANAGE_WORKFLOWS', 'MANAGE_FORMS', 'MANAGE_FORM_SECTIONS',
-        'MANAGE_ROLES', 'MANAGE_STAFF',
-        'VIEW_AUDIT_LOGS', 'BGV_VIEW', 'BGV_VIEW_DOSSIER', 'BGV_MANAGE', 'BGV_DISPATCH_VENDOR',
-        'BGV_UPLOAD_CERTIFICATE', 'BGV_APPROVE_REJECT', 'BGV_VENDOR', 'BGV_CONFIGURE_FIELDS', 'BGV_VIEW_SCOPE_ALL',
-        'INVITES_CREATE', 'INVITES_MANAGE', 'INVITES_EDIT', 'INVITES_REACTIVATE', 'INVITES_DELETE',
-        'INVITES_VIEW_ALL', 'VACANCIES_MANAGE', 'VACANCIES_POST', 'DISCIPLINE_MANAGE', 'DISCIPLINE_CREATE',
-        'DISCIPLINE_ISSUE', 'DISCIPLINE_DELETE', 'GAMIFICATION_MANAGE',
         'EMPLOYEES_ACTION_RELIEVE', 'EMPLOYEES_ACTION_REJOIN', 'EMPLOYEES_ACTION_RESTORE', 'EMPLOYEES_EDIT_PROFILE', 'EMPLOYEES_MANAGE_SECURITY',
-        'GRIEVANCES_VIEW', 'GRIEVANCES_VIEW_SCOPE_ALL', 'GRIEVANCES_RESOLVE', 'GRIEVANCES_DELETE',
+        'INVITES_CREATE', 'INVITES_MANAGE', 'INVITES_EDIT', 'INVITES_SET_EXPIRY', 'INVITES_REACTIVATE', 'INVITES_DELETE', 'INVITES_VIEW_ALL', 'INVITES_VIEW_SCOPE_ALL',
+        'LEAVES_APPROVE', 'LEAVES_DELETE', 'LEAVES_MANAGE_BALANCES', 'MANAGE_LEAVE_TYPES',
+        'ACCOUNT_UPDATES_APPROVE', 'ACCOUNT_UPDATES_DELETE', 'RESIGNATIONS_APPROVE', 'RESIGNATIONS_DELETE',
+        'VIEW_AUDIT_LOGS', 'BGV_VIEW', 'BGV_VIEW_DOSSIER', 'BGV_MANAGE', 'BGV_DISPATCH_VENDOR',
+        'BGV_UPLOAD_CERTIFICATE', 'BGV_APPROVE_REJECT', 'BGV_VENDOR', 'BGV_CONFIGURE_FIELDS',
+        'VACANCIES_MANAGE', 'VACANCIES_POST', 'DISCIPLINE_MANAGE', 'DISCIPLINE_CREATE',
+        'DISCIPLINE_ISSUE', 'DISCIPLINE_DELETE', 'GAMIFICATION_MANAGE',
+        'GRIEVANCES_VIEW', 'GRIEVANCES_RESOLVE', 'GRIEVANCES_DELETE',
         'REWARDS_VIEW', 'REWARDS_MANAGE'
     ]);
 
     // SuperAdmin already bypasses all rules (isSuperAdmin: true), so permissions array can be empty in claims
-    const rulePermissions = isSuperAdmin 
-        ? [] 
-        : finalPermissions.filter(p => FIRESTORE_RULES_PERMS.has(p));
+    const rulePermissions = isSuperAdmin
+        ? []
+        : Array.from(FIRESTORE_RULES_PERMS).filter(p => finalPermissions.includes(p));
 
+    const isRestrictedNonAdmin = NON_ADMIN_ROLE_IDS.has(roleId);
     let claims = {
-        isAdmin: true,
+        isAdmin: !isRestrictedNonAdmin,
         isSuperAdmin,
+        isDisabled: false,
         roleId,
         sitesManaged: (sitesManaged || []).slice(0, 20),
         permissions: rulePermissions
     };
 
-    // Strict safety cap: If payload ever approaches 900 bytes, prune permissions safely
-    while (JSON.stringify(claims).length > 900 && claims.permissions.length > 0) {
-        claims.permissions.pop();
+    // Fits within Firebase 1,000-byte limit without losing critical permissions: trim sitesManaged excess first if needed (UDF-AUD-90)
+    if (JSON.stringify(claims).length > 980 && claims.sitesManaged.length > 5) {
+        console.warn(`[AUTH CLAIMS] Claims size ${JSON.stringify(claims).length} > 980 bytes for uid=${uid}; capping sitesManaged slice before permissions.`);
+        while (JSON.stringify(claims).length > 980 && claims.sitesManaged.length > 5) {
+            claims.sitesManaged.pop();
+        }
+    }
+    if (JSON.stringify(claims).length > 980) {
+        console.error(`[AUTH CLAIMS CRITICAL] Claims still exceed 980 bytes for uid=${uid}; trimming lowest-priority permissions.`);
+        while (JSON.stringify(claims).length > 980 && claims.permissions.length > 0) {
+            claims.permissions.pop();
+        }
     }
 
     try {
@@ -4274,12 +4869,14 @@ exports.setAdminClaims = secureOnCall(async (request) => {
     const profile = staffData || userData;
 
     if (!profile) {
-        await admin.auth().setCustomUserClaims(uid, {});
+        await admin.auth().setCustomUserClaims(uid, { isDisabled: true });
+        await admin.auth().revokeRefreshTokens(uid).catch(() => {});
         throw new functions.https.HttpsError('permission-denied', 'Unauthorized: Caller is not a registered staff member.');
     }
 
     if (profile.isDisabled === true || profile.isActive === false) {
-        await admin.auth().setCustomUserClaims(uid, {});
+        await admin.auth().setCustomUserClaims(uid, { isDisabled: true });
+        await admin.auth().revokeRefreshTokens(uid).catch(() => {});
         throw new functions.https.HttpsError('permission-denied', 'Unauthorized: Account is inactive or disabled.');
     }
 
@@ -4287,6 +4884,7 @@ exports.setAdminClaims = secureOnCall(async (request) => {
         const resolvedDocId = staffDocSnap.exists ? uid : (staffEmailSnap && !staffEmailSnap.empty ? staffEmailSnap.docs[0].id : uid);
         const res = await computeAndApplyUserClaims(uid, resolvedDocId, null);
         if (!res.isAdmin) {
+            await admin.auth().revokeRefreshTokens(uid).catch(() => {});
             throw new functions.https.HttpsError('permission-denied', 'Unauthorized to receive admin claims.');
         }
         return res;
@@ -4305,10 +4903,7 @@ exports.refreshAdminClaims = secureOnCall(async (request) => {
     if (!request.auth) {
         throw new functions.https.HttpsError('unauthenticated', 'Must be authenticated.');
     }
-    if (request.auth.token && request.auth.token.isDisabled === true) {
-        throw new functions.https.HttpsError('permission-denied', 'Account is disabled.');
-    }
-
+    const db = admin.firestore();
     const callerUid = request.auth.uid;
     const { targetUid } = request.data || {};
 
@@ -4316,26 +4911,28 @@ exports.refreshAdminClaims = secureOnCall(async (request) => {
         throw new functions.https.HttpsError('invalid-argument', 'targetUid is required.');
     }
 
-    const db = admin.firestore();
-    const [callerStaff, callerUser] = await Promise.all([
-        db.collection('staff_accounts').doc(callerUid).get(),
-        db.collection('users').doc(callerUid).get()
-    ]);
-    const callerDoc = callerStaff.exists ? callerStaff.data() : (callerUser.exists ? callerUser.data() : null);
-    if (!callerDoc || callerDoc.isDisabled === true || callerDoc.isActive === false) {
-        throw new functions.https.HttpsError('permission-denied', 'Only active staff can refresh admin claims.');
-    }
-
-    const isSuperAdmin = (request.auth.token && (request.auth.token.isSuperAdmin === true || request.auth.token.roleId === 'role-super-admin' || request.auth.token.roleId === 'super-admin')) ||
-        callerDoc.isSuperAdmin === true ||
-        callerDoc.roleId === 'role-super-admin' ||
-        callerDoc.roleId === 'super-admin';
-    if (!isSuperAdmin && callerUid !== targetUid) {
+    const authz = await resolveStaffAuthz(db, callerUid, request.auth.token || {});
+    if (!authz.isSuperAdmin && callerUid !== targetUid) {
         throw new functions.https.HttpsError('permission-denied', 'Only SuperAdmins can refresh another user\'s claims.');
     }
 
     try {
+        const priorUser = await admin.auth().getUser(targetUid).catch(() => null);
+        const priorClaims = (priorUser && priorUser.customClaims) || {};
         const res = await computeAndApplyUserClaims(targetUid);
+        // Revoke refresh tokens whenever privileges are revoked, disabled, or downgraded (UDF-AUD-334)
+        const priorPerms = Array.isArray(priorClaims.permissions) ? priorClaims.permissions : [];
+        const newPerms = Array.isArray(res.permissions) ? res.permissions : [];
+        const wasDowngraded = Boolean(
+            res.isDisabled ||
+            !res.isAdmin ||
+            (priorClaims.isSuperAdmin && !res.isSuperAdmin) ||
+            (priorClaims.isAdmin && !res.isAdmin) ||
+            priorPerms.some(p => !newPerms.includes(p))
+        );
+        if (wasDowngraded) {
+            await admin.auth().revokeRefreshTokens(targetUid).catch(() => {});
+        }
         await db.collection('staff_accounts').doc(targetUid).set({ claimsUpdatedAt: admin.firestore.FieldValue.serverTimestamp() }, { merge: true });
         return { success: true, ...res };
     } catch (error) {
@@ -4356,13 +4953,20 @@ exports.refreshAdminClaims = secureOnCall(async (request) => {
  */
 exports.onRoleWritten = onDocumentWritten("roles/{roleId}", async (event) => {
     const roleId = event.params.roleId;
+    const beforeData = event.data?.before?.data() || {};
+    const afterData = event.data?.after?.data() || null;
+    const beforePerms = Array.isArray(beforeData.permissions) ? beforeData.permissions : [];
+    const afterPerms = afterData && Array.isArray(afterData.permissions) ? afterData.permissions : [];
+    const shouldRevokeTokens = !afterData || afterData.isDisabled === true || beforePerms.some(p => !afterPerms.includes(p));
+
     const db = admin.firestore();
     console.log(`[TRIGGER: onRoleWritten] Role ${roleId} changed, recomputing claims for affected staff...`);
 
     try {
-        const [staffAccSnap, legacyStaffSnap] = await Promise.all([
+        const [staffAccSnap, legacyStaffSnap, usersSnap] = await Promise.all([
             db.collection('staff_accounts').where('roleId', '==', roleId).get(),
-            db.collection('staff').where('roleId', '==', roleId).get()
+            db.collection('staff').where('roleId', '==', roleId).get(),
+            db.collection('users').where('roleId', '==', roleId).get()
         ]);
 
         const processedUids = new Set();
@@ -4379,6 +4983,9 @@ exports.onRoleWritten = onDocumentWritten("roles/{roleId}", async (event) => {
             if (authUser && !processedUids.has(authUid)) {
                 processedUids.add(authUid);
                 await computeAndApplyUserClaims(authUid, docSnap.id, data);
+                if (shouldRevokeTokens) {
+                    await admin.auth().revokeRefreshTokens(authUid).catch(() => {});
+                }
                 updates.push(docSnap.ref.update({
                     claimsUpdatedAt: admin.firestore.FieldValue.serverTimestamp()
                 }));
@@ -4387,6 +4994,7 @@ exports.onRoleWritten = onDocumentWritten("roles/{roleId}", async (event) => {
 
         for (const d of staffAccSnap.docs) await handleStaffDoc(d);
         for (const d of legacyStaffSnap.docs) await handleStaffDoc(d);
+        for (const d of usersSnap.docs) await handleStaffDoc(d);
 
         await Promise.all(updates);
         console.log(`[TRIGGER: onRoleWritten] Successfully refreshed claims for ${processedUids.size} staff members.`);
@@ -4430,11 +5038,21 @@ async function handleStaffOrUserWritten(event, collectionName) {
                 if (activeDoc.exists && staffId !== authUid) {
                     console.log(`[TRIGGER: handleStaffOrUserWritten] Skipping claim clear for migrated doc ${collectionName}/${staffId} -> ${authUid}`);
                 } else {
-                    await admin.auth().setCustomUserClaims(authUid, {});
-                    console.log(`[TRIGGER: handleStaffOrUserWritten] Cleared claims for deleted doc ${collectionName}/${authUid}`);
+                    await admin.auth().setCustomUserClaims(authUid, { isDisabled: true });
+                    await admin.auth().revokeRefreshTokens(authUid).catch(() => {});
+                    console.log(`[TRIGGER: handleStaffOrUserWritten] Cleared claims & revoked tokens for deleted doc ${collectionName}/${authUid}`);
                 }
             } else {
                 await computeAndApplyUserClaims(authUid, staffId, afterData);
+                const nowDisabled = afterData?.isDisabled === true || afterData?.isActive === false;
+                const roleChanged = Boolean(beforeData && afterData && (
+                    beforeData.roleId !== afterData.roleId ||
+                    JSON.stringify(beforeData.permissionOverrides || {}) !== JSON.stringify(afterData.permissionOverrides || {}) ||
+                    JSON.stringify(beforeData.sitesManaged || []) !== JSON.stringify(afterData.sitesManaged || [])
+                ));
+                if (nowDisabled || roleChanged) {
+                    await admin.auth().revokeRefreshTokens(authUid).catch(() => {});
+                }
                 await event.data.after.ref.update({
                     claimsUpdatedAt: admin.firestore.FieldValue.serverTimestamp()
                 });
@@ -4506,25 +5124,45 @@ exports.onSettingsSitesWritten = onDocumentWritten("settings/sites", async (even
     console.log(`[TRIGGER: onSettingsSitesWritten] Supervisor changes detected for: ${Array.from(changedSups).join(', ')}`);
     const db = admin.firestore();
 
+    // Resolve supId across doc ID, username, usernameLower, and employeeId across staff_accounts, users, and staff (UDF-AUD-180)
+    const resolveSupervisorStaffDoc = async (supId) => {
+        const collections = ['staff_accounts', 'users', 'staff'];
+        for (const col of collections) {
+            const directSnap = await db.collection(col).doc(supId).get();
+            if (directSnap.exists) return directSnap;
+        }
+        const supLower = String(supId).trim().toLowerCase();
+        for (const col of collections) {
+            const [byUserLower, byUser, byEmpId] = await Promise.all([
+                db.collection(col).where('usernameLower', '==', supLower).limit(1).get(),
+                db.collection(col).where('username', '==', supId).limit(1).get(),
+                db.collection(col).where('employeeId', '==', supId).limit(1).get()
+            ]);
+            if (!byUserLower.empty) return byUserLower.docs[0];
+            if (!byUser.empty) return byUser.docs[0];
+            if (!byEmpId.empty) return byEmpId.docs[0];
+        }
+        return null;
+    };
+
     for (const supId of changedSups) {
         try {
-            let authUser = await admin.auth().getUser(supId).catch(() => null);
-            let targetDocId = null;
-            let targetDocData = null;
-            if (!authUser) {
-                const snap = await db.collection('staff_accounts').doc(supId).get();
-                if (snap.exists && snap.data().email) {
-                    targetDocId = snap.id;
-                    targetDocData = snap.data();
-                    authUser = await admin.auth().getUserByEmail(snap.data().email).catch(() => null);
-                }
-            } else {
-                targetDocId = supId;
-                const snap = await db.collection('staff_accounts').doc(supId).get();
-                if (snap.exists) targetDocData = snap.data();
+            const matchedSnap = await resolveSupervisorStaffDoc(supId);
+            let targetDocId = matchedSnap ? matchedSnap.id : null;
+            let targetDocData = matchedSnap ? matchedSnap.data() : null;
+            let authUid = targetDocData?.uid || targetDocId || supId;
+            let authUser = await admin.auth().getUser(authUid).catch(() => null);
+            if (!authUser && targetDocData?.email) {
+                authUser = await admin.auth().getUserByEmail(targetDocData.email).catch(() => null);
+                if (authUser) authUid = authUser.uid;
             }
             if (authUser) {
                 await computeAndApplyUserClaims(authUser.uid, targetDocId, targetDocData);
+                if (matchedSnap) {
+                    await matchedSnap.ref.update({
+                        claimsUpdatedAt: admin.firestore.FieldValue.serverTimestamp()
+                    }).catch(() => {});
+                }
                 console.log(`[TRIGGER: onSettingsSitesWritten] Recomputed claims for supervisor ${authUser.uid}`);
             }
         } catch (supErr) {
@@ -4762,11 +5400,6 @@ exports.submitCorrectionServer = secureOnCall(async (request) => {
         }
     }
 
-    // Verify session token is current if activeSessionToken is recorded (UDF-AUD-87)
-    if (sessionToken && reqData.activeSessionToken && sessionToken !== reqData.activeSessionToken) {
-        throw new functions.https.HttpsError('permission-denied', 'Correction session has been superseded by a newer session.');
-    }
-
     // Resolve target record first
     const targetCollection = reqData.targetType === 'employee' ? 'employees' : 'onboarding_submissions';
     let targetRef = db.collection(targetCollection).doc(reqData.targetId);
@@ -4786,35 +5419,57 @@ exports.submitCorrectionServer = secureOnCall(async (request) => {
 
     const targetData = targetSnap.data();
 
-    // Authorization: Either valid sessionToken HMAC OR authenticated caller matching the record or admin
+    // Authorization: Constant-time HMAC sessionToken OR verified live owner/authorized staff (UDF-AUD-87 / UDF-AUD-436)
     let isAuthorized = false;
+    let callerIsSuperAdmin = false;
+    let actorId = 'DATA_CORRECTION_SESSION';
+    let actorName = 'Candidate / Correction Session';
+    let actorRole = 'Candidate';
+
     if (sessionToken) {
-        const crypto = require('crypto');
-        const [tokenHash, tsStr] = String(sessionToken).split('.');
-        const timestamp = parseInt(tsStr, 10);
-        if (tokenHash && !isNaN(timestamp) && (Date.now() - timestamp <= 2 * 60 * 60 * 1000)) {
-            const expectedPayload = `${cleanToken}:${timestamp}:${reqData.targetId}`;
-            const hmacSecret = process.env.CORRECTION_HMAC_SECRET;
-    if (!hmacSecret) {
-        console.error('[SECURITY FATAL] CORRECTION_HMAC_SECRET environment variable is missing.');
-        throw new functions.https.HttpsError('internal', 'Server security configuration error.');
-    }
-            const expectedHash = crypto.createHmac('sha256', hmacSecret).update(expectedPayload).digest('hex');
-            if (tokenHash === expectedHash) {
-                isAuthorized = true;
+        const hmacCheck = await verifyCorrectionSessionHmac(db, cleanToken, sessionToken, [reqData.targetId, targetSnap.id]);
+        if (!hmacCheck.valid) {
+            if (hmacCheck.reason === 'superseded') {
+                throw new functions.https.HttpsError('permission-denied', 'Correction session has been superseded by a newer session.');
             }
+            if (hmacCheck.reason === 'server_config') {
+                throw new functions.https.HttpsError('internal', 'Server security configuration error.');
+            }
+        } else {
+            isAuthorized = true;
         }
     }
 
     if (!isAuthorized && request.auth) {
         const callerUid = request.auth.uid;
-        const emailVerified = request.auth.token?.email_verified === true;
-        const callerEmail = emailVerified ? (request.auth.token?.email || '').toLowerCase().trim() : '';
+        const callerToken = request.auth.token || {};
+        const emailVerified = callerToken.email_verified === true;
+        const callerEmail = emailVerified ? (callerToken.email || '').toLowerCase().trim() : '';
         const targetEmail = (targetData.linkedGoogleEmail || targetData.email || reqData.linkedGoogleEmail || '').toLowerCase().trim();
         const isOwner = callerUid === targetData.uid || callerUid === targetData.linkedUid || (callerEmail && callerEmail === targetEmail);
-        const isAdmin = request.auth.token?.isDisabled !== true && (request.auth.token?.isSuperAdmin === true || (Array.isArray(request.auth.token?.permissions) && request.auth.token.permissions.includes('SUBMISSIONS_CREATE_CORRECTION_LINK')));
-        if (isOwner || isAdmin) {
+
+        if (isOwner && callerToken.isDisabled !== true) {
             isAuthorized = true;
+            actorId = callerUid;
+            actorName = callerToken.name || callerEmail || 'Candidate';
+        } else {
+            const authz = await resolveStaffAuthz(db, callerUid, callerToken, { allowEmployee: true, includeSupervisorSites: true });
+            callerIsSuperAdmin = authz.isSuperAdmin;
+            const targetSite = targetData.currentSiteId || targetData.siteId || reqData.siteId || '';
+            const hasGlobalScope = authz.permissions.includes('EMPLOYEES_VIEW_SCOPE_ALL') ||
+                authz.permissions.includes('SUBMISSIONS_VIEW_SCOPE_ALL') ||
+                authz.permissions.includes('MANAGE_ALL_SITES');
+            const hasCorrectionPerm = authz.isSuperAdmin || (authz.isActiveStaff && (
+                authz.permissions.includes('SUBMISSIONS_CREATE_CORRECTION_LINK') ||
+                authz.permissions.includes('EMPLOYEES_REQUEST_CORRECTION')
+            ) && (hasGlobalScope || (targetSite && authz.sitesManaged.includes(targetSite))));
+
+            if (hasCorrectionPerm) {
+                isAuthorized = true;
+                actorId = callerUid;
+                actorName = authz.name || 'Admin';
+                actorRole = authz.roleName || 'Staff';
+            }
         }
     }
 
@@ -4822,20 +5477,34 @@ exports.submitCorrectionServer = secureOnCall(async (request) => {
         throw new functions.https.HttpsError('permission-denied', 'Correction session expired or invalid. Please verify again.');
     }
 
-    const updates = {
-        updatedAt: new Date().toISOString(),
-        lastUpdated: new Date().toISOString(),
-        activeCorrectionToken: admin.firestore.FieldValue.delete()
-    };
+    await assertPortalWritable(db, callerIsSuperAdmin);
 
-    // Filter updated fields to only allow those requested in reqData.requestedFields (or all if empty)
-    const allowedFields = Array.isArray(reqData.requestedFields) && reqData.requestedFields.length > 0 ? new Set(reqData.requestedFields) : null;
+    // Strictly enforce requestedFields whitelist — NEVER fall back to null/allow-all (UDF-AUD-191)
+    if (!Array.isArray(reqData.requestedFields) || reqData.requestedFields.length === 0) {
+        throw new functions.https.HttpsError('failed-precondition', 'Correction request has no authorized editable fields configured.');
+    }
+    const allowedFields = new Set(reqData.requestedFields);
     const processedData = {};
     for (const [k, v] of Object.entries(updatedFields)) {
-        if (!allowedFields || allowedFields.has(k)) {
+        if (allowedFields.has(k)) {
             processedData[k] = v;
         }
     }
+    if (Object.keys(processedData).length === 0) {
+        throw new functions.https.HttpsError('invalid-argument', 'No permitted correction fields were supplied.');
+    }
+
+    const nowIso = new Date().toISOString();
+    const updates = {
+        updatedAt: nowIso,
+        lastUpdated: nowIso,
+        activeCorrectionToken: admin.firestore.FieldValue.delete()
+    };
+    const subSyncUpdates = {
+        updatedAt: nowIso,
+        lastUpdated: nowIso,
+        activeCorrectionToken: admin.firestore.FieldValue.delete()
+    };
 
     if (reqData.targetType === 'employee') {
         for (const [key, value] of Object.entries(processedData)) {
@@ -4844,6 +5513,8 @@ exports.submitCorrectionServer = secureOnCall(async (request) => {
             if (targetData.formData) {
                 updates[`formData.${key}`] = value;
             }
+            subSyncUpdates[`formData.${key}`] = value;
+            subSyncUpdates[`data.${key}`] = value;
         }
     } else {
         // Reset status back to 'Pending' so submission reappears in HR Review queue (UDF-AUD-87)
@@ -4858,7 +5529,7 @@ exports.submitCorrectionServer = secureOnCall(async (request) => {
         }
     }
 
-    // Sync top-level identifiers if modified, enforcing strict server-side validation (Finding 4)
+    // Sync top-level identifiers if modified, enforcing strict server-side validation + Full Name UUID (UDF-AUD-191)
     for (const [fieldKey, fieldVal] of Object.entries(processedData)) {
         const strVal = typeof fieldVal === 'string' ? fieldVal.trim() : (fieldVal?.value || '');
         if (!strVal) continue;
@@ -4869,6 +5540,7 @@ exports.submitCorrectionServer = secureOnCall(async (request) => {
                 throw new functions.https.HttpsError('invalid-argument', 'Invalid PAN format. Must be 10 characters (e.g. ABCDE1234F).');
             }
             updates.panNumber = cleanPan;
+            subSyncUpdates.panNumber = cleanPan;
         }
         if (/aadhaar|aadhar/i.test(keyLower) || fieldKey === '18855ee9-0d66-41d6-988b-128b776a8c5b') {
             const cleanAadhaar = strVal.replace(/\D/g, '');
@@ -4876,6 +5548,7 @@ exports.submitCorrectionServer = secureOnCall(async (request) => {
                 throw new functions.https.HttpsError('invalid-argument', 'Invalid Aadhaar format. Must be 12 digits.');
             }
             updates.aadhaarNumber = cleanAadhaar;
+            subSyncUpdates.aadhaarNumber = cleanAadhaar;
         }
         if (/uan/i.test(keyLower) || fieldKey === 'f6665f3e-98f4-4d92-8b53-adcaa1993bbe') {
             const cleanUan = strVal.replace(/\D/g, '');
@@ -4883,6 +5556,7 @@ exports.submitCorrectionServer = secureOnCall(async (request) => {
                 throw new functions.https.HttpsError('invalid-argument', 'Invalid UAN format. Must be 12 digits.');
             }
             updates.uanNumber = cleanUan;
+            subSyncUpdates.uanNumber = cleanUan;
         }
         if (/phone|mobile|contact/i.test(keyLower) || fieldKey === 'eb3617dc-9f1d-475d-a2db-005b6bc2500c') {
             const cleanPhone = strVal.replace(/\D/g, '').slice(-10);
@@ -4890,43 +5564,134 @@ exports.submitCorrectionServer = secureOnCall(async (request) => {
                 throw new functions.https.HttpsError('invalid-argument', 'Invalid mobile phone number. Must be 10 digits.');
             }
             updates.phoneNumber = cleanPhone;
+            subSyncUpdates.phoneNumber = cleanPhone;
         }
-        if (/name|applicant_?name/i.test(keyLower) && !/father|mother|spouse|reference|bank/i.test(keyLower)) {
+        if (fieldKey === '7debf274-baee-4bac-a137-4b4b46719874' || ((/\bname\b|applicant_?name/i.test(keyLower)) && !/father|mother|spouse|reference|bank/i.test(keyLower))) {
             updates.applicantName = strVal;
+            updates.fullName = strVal;
+            subSyncUpdates.applicantName = strVal;
+            subSyncUpdates.fullName = strVal;
         }
     }
 
-    // Atomic batch commit for target document update, request completion, and audit trail
-    const batch = db.batch();
-    batch.update(targetRef, updates);
-    batch.update(docRef, {
-        status: 'completed',
-        completedAt: new Date().toISOString(),
-        submittedUpdates: processedData
-    });
+    // Re-run duplicate detection after correction (UDF-AUD-87)
+    const mergedForm = {
+        ...(targetData.formData || targetData.profileData || targetData.data || {}),
+        ...processedData
+    };
+    const nextAadhaar = String(updates.aadhaarNumber || targetData.aadhaarNumber || targetData.aadhaar || mergedForm['18855ee9-0d66-41d6-988b-128b776a8c5b'] || '').replace(/\D/g, '');
+    const nextPan = String(updates.panNumber || targetData.panNumber || targetData.pan || mergedForm['da8edb18-4bed-41ca-8233-2280b97dac8d'] || '').toUpperCase().trim();
+    const nextPhone = String(updates.phoneNumber || targetData.phoneNumber || targetData.phone || targetData.contactNumber || mergedForm['eb3617dc-9f1d-475d-a2db-005b6bc2500c'] || '').replace(/\D/g, '').slice(-10);
+    const nextEmail = String(targetData.linkedGoogleEmail || targetData.email || mergedForm.email || '').toLowerCase().trim();
 
-    const auditRef = db.collection('audit_logs').doc();
-    batch.set(auditRef, {
-        action: 'UPDATE',
-        actionType: 'UPDATE',
-        category: 'EMPLOYEES',
-        targetModule: 'EMPLOYEES',
-        details: `Data correction completed for ${reqData.targetType} ${reqData.targetId} via token ${cleanToken}`,
-        description: `Data correction completed for ${reqData.targetType} ${reqData.targetId} via token ${cleanToken}`,
-        targetId: reqData.targetId,
-        actorId: 'DATA_CORRECTION_SESSION',
-        actorName: 'Candidate / Correction Session',
-        actorRole: 'Candidate',
-        timestamp: admin.firestore.FieldValue.serverTimestamp(),
-        performedBy: 'DATA_CORRECTION_SESSION',
-        metadata: {
-            requestId: cleanToken,
-            targetType: reqData.targetType,
-            modifiedFields: Object.keys(processedData)
+    const dupChecks = [
+        { field: 'Aadhaar Card', value: nextAadhaar, empFields: ['aadhaar', 'aadhaarNumber'], subFields: ['aadhaar', 'aadhaarNumber'] },
+        { field: 'PAN Card', value: nextPan, empFields: ['pan', 'panNumber'], subFields: ['pan', 'panNumber'] },
+        { field: 'Contact Number', value: nextPhone, empFields: ['phone', 'phoneNumber', 'contactNumber'], subFields: ['phone', 'phoneNumber', 'contactNumber'] },
+        { field: 'Email', value: nextEmail, empFields: ['email', 'linkedGoogleEmail'], subFields: ['email', 'linkedGoogleEmail'] }
+    ].filter(c => c.value && c.value.length >= 5);
+
+    const pairedSubSnap = reqData.targetType === 'employee'
+        ? await resolveSubmissionDocAdmin(db, targetData.employeeId, targetSnap.id)
+        : null;
+    const selfDocIds = new Set([targetSnap.id, pairedSubSnap?.id, targetData.submissionId, targetData.portalId].filter(Boolean));
+    const recomputedDupMatches = [];
+
+    for (const chk of dupChecks) {
+        for (const qf of chk.empFields) {
+            const qSnap = await db.collection('employees').where(qf, '==', chk.value).limit(3).get();
+            for (const d of qSnap.docs) {
+                if (selfDocIds.has(d.id)) continue;
+                const ed = d.data() || {};
+                if (ed.deletedAt || ed.isDeleted) continue;
+                const isRelieved = ed.isRelieved === true || ed.isActive === false;
+                recomputedDupMatches.push({
+                    matchType: !isRelieved ? 'EXISTING_ACTIVE_EMPLOYEE' : 'EX_EMPLOYEE_REHIRE',
+                    matchedField: chk.field,
+                    matchedValue: chk.value,
+                    matchedId: ed.employeeId || ed.portalId || d.id,
+                    matchedName: ed.applicantName || 'Employee',
+                    matchedSite: ed.siteName || ed.currentSiteId || 'N/A',
+                    details: `${!isRelieved ? 'Active employee' : 'Ex-employee'} matches updated ${chk.field}.`
+                });
+            }
         }
-    });
+        for (const sf of chk.subFields) {
+            const qSnap = await db.collection('onboarding_submissions').where(sf, '==', chk.value).limit(3).get();
+            for (const d of qSnap.docs) {
+                if (selfDocIds.has(d.id)) continue;
+                const sd = d.data() || {};
+                if (sd.deletedAt || sd.isDeleted || sd.status === 'Archived' || sd.status === 'Rejected') continue;
+                recomputedDupMatches.push({
+                    matchType: 'DUPLICATE_SUBMISSION',
+                    matchedField: chk.field,
+                    matchedValue: chk.value,
+                    matchedId: sd.employeeId || d.id,
+                    submissionId: d.id,
+                    matchedName: sd.applicantName || 'Candidate',
+                    matchedSite: sd.siteName || sd.siteId || 'N/A',
+                    details: `Submission (${d.id}) matches updated ${chk.field}.`
+                });
+            }
+        }
+    }
 
-    await batch.commit();
+    const dupSummary = recomputedDupMatches.length > 0
+        ? {
+            isDuplicate: true,
+            matchType: recomputedDupMatches[0].matchType,
+            matchedField: recomputedDupMatches[0].matchedField,
+            matchedValue: recomputedDupMatches[0].matchedValue,
+            matchedId: recomputedDupMatches[0].matchedId,
+            submissionId: recomputedDupMatches[0].submissionId || null,
+            matchedName: recomputedDupMatches[0].matchedName,
+            matchedSite: recomputedDupMatches[0].matchedSite,
+            matches: recomputedDupMatches
+        }
+        : { isDuplicate: false, matches: [] };
+    updates.duplicateMatches = recomputedDupMatches;
+    updates.duplicateCheck = dupSummary;
+    subSyncUpdates.duplicateMatches = recomputedDupMatches;
+    subSyncUpdates.duplicateCheck = dupSummary;
+
+    // Atomic transaction committing target doc, paired submission doc (if employee), request completion, and audit log (UDF-AUD-436 / UDF-AUD-87)
+    const auditRef = db.collection('audit_logs').doc();
+    await db.runTransaction(async (tx) => {
+        const freshReqSnap = await tx.get(docRef);
+        if (!freshReqSnap.exists || freshReqSnap.data()?.status !== 'pending') {
+            throw new functions.https.HttpsError('failed-precondition', 'Correction request is no longer pending.');
+        }
+
+        tx.update(targetRef, updates);
+        if (pairedSubSnap && pairedSubSnap.exists) {
+            tx.update(pairedSubSnap.ref, subSyncUpdates);
+        }
+        tx.update(docRef, {
+            status: 'completed',
+            completedAt: nowIso,
+            submittedUpdates: processedData
+        });
+
+        tx.set(auditRef, {
+            action: 'UPDATE',
+            actionType: 'UPDATE',
+            category: 'EMPLOYEES',
+            targetModule: 'EMPLOYEES',
+            details: `Data correction completed for ${reqData.targetType} ${reqData.targetId} via token ${cleanToken}`,
+            description: `Data correction completed for ${reqData.targetType} ${reqData.targetId} via token ${cleanToken}`,
+            targetId: reqData.targetId,
+            actorId,
+            actorName,
+            actorRole,
+            timestamp: admin.firestore.FieldValue.serverTimestamp(),
+            performedBy: actorId,
+            metadata: {
+                requestId: cleanToken,
+                targetType: reqData.targetType,
+                modifiedFields: Object.keys(processedData)
+            }
+        });
+    });
 
     console.log(`[submitCorrectionServer] Successfully processed correction ${cleanToken} for ${reqData.targetId}`);
     return { success: true };
@@ -4941,7 +5706,11 @@ exports.submitCorrectionServer = secureOnCall(async (request) => {
  * Triggered on Firestore when a new document is created in /onboarding_submissions/{submissionId}.
  * Executes guaranteed server-side duplicate detection, audit logging, and draft cleanup.
  */
-exports.onSubmissionCreated = onDocumentCreated("onboarding_submissions/{submissionId}", async (event) => {
+exports.onSubmissionCreated = onDocumentCreated({
+    document: "onboarding_submissions/{submissionId}",
+    timeoutSeconds: 300,
+    memory: "1GiB"
+}, async (event) => {
     const submissionId = event.params.submissionId;
     const snap = event.data;
     if (!snap) return;
@@ -4956,17 +5725,17 @@ exports.onSubmissionCreated = onDocumentCreated("onboarding_submissions/{submiss
         // 1. Extract candidate identifiers
         const candidateAadhaar = String(
             data.aadhaar || data.aadhaarNumber || formData.aadhaar || formData.aadhaarNumber ||
-            formData['18855ee9-0d66-41d6-988b-128b776a8c5b'] || ''
+            formData['18855ee9-0d66-41d6-988b-128b776a8c5b'] || formData['Aadhar Card No'] || ''
         ).replace(/\s+/g, '').trim();
 
         const candidatePan = String(
             data.pan || data.panNumber || formData.pan || formData.panNumber ||
-            formData['da8edb18-4bed-41ca-8233-2280b97dac8d'] || ''
+            formData['da8edb18-4bed-41ca-8233-2280b97dac8d'] || formData['PAN Card No'] || ''
         ).toUpperCase().trim();
 
         const candidatePhone = String(
-            data.phone || data.contactNumber || formData.phone || formData.contactNumber ||
-            formData['eb3617dc-9f1d-475d-a2db-005b6bc2500c'] || ''
+            data.phone || data.phoneNumber || data.contactNumber || formData.phone || formData.phoneNumber || formData.contactNumber ||
+            formData['eb3617dc-9f1d-475d-a2db-005b6bc2500c'] || formData['Contact Number'] || ''
         ).replace(/[^\d]/g, '').slice(-10);
 
         let candidateEmail = String(
@@ -4974,58 +5743,108 @@ exports.onSubmissionCreated = onDocumentCreated("onboarding_submissions/{submiss
         ).toLowerCase().trim();
 
         const checks = [
-            { field: 'Aadhaar Card', value: candidateAadhaar, queryFields: ['aadhaar', 'aadhaarNumber', 'data.18855ee9-0d66-41d6-988b-128b776a8c5b', 'profileData.18855ee9-0d66-41d6-988b-128b776a8c5b'] },
-            { field: 'PAN Card', value: candidatePan, queryFields: ['pan', 'panNumber', 'data.da8edb18-4bed-41ca-8233-2280b97dac8d', 'profileData.da8edb18-4bed-41ca-8233-2280b97dac8d'] },
-            { field: 'Contact Number', value: candidatePhone, queryFields: ['phone', 'contactNumber', 'data.eb3617dc-9f1d-475d-a2db-005b6bc2500c', 'profileData.eb3617dc-9f1d-475d-a2db-005b6bc2500c'] },
-            { field: 'Email', value: candidateEmail, queryFields: ['email', 'linkedGoogleEmail', 'applicantEmail'] }
+            {
+                field: 'Aadhaar Card',
+                value: candidateAadhaar,
+                empFields: ['aadhaar', 'aadhaarNumber', 'data.18855ee9-0d66-41d6-988b-128b776a8c5b', 'profileData.18855ee9-0d66-41d6-988b-128b776a8c5b'],
+                subFields: ['aadhaar', 'aadhaarNumber', 'formData.18855ee9-0d66-41d6-988b-128b776a8c5b', 'data.18855ee9-0d66-41d6-988b-128b776a8c5b']
+            },
+            {
+                field: 'PAN Card',
+                value: candidatePan,
+                empFields: ['pan', 'panNumber', 'data.da8edb18-4bed-41ca-8233-2280b97dac8d', 'profileData.da8edb18-4bed-41ca-8233-2280b97dac8d'],
+                subFields: ['pan', 'panNumber', 'formData.da8edb18-4bed-41ca-8233-2280b97dac8d', 'data.da8edb18-4bed-41ca-8233-2280b97dac8d']
+            },
+            {
+                field: 'Contact Number',
+                value: candidatePhone,
+                empFields: ['phone', 'phoneNumber', 'contactNumber', 'data.eb3617dc-9f1d-475d-a2db-005b6bc2500c', 'profileData.eb3617dc-9f1d-475d-a2db-005b6bc2500c'],
+                subFields: ['phone', 'phoneNumber', 'contactNumber', 'formData.eb3617dc-9f1d-475d-a2db-005b6bc2500c', 'data.eb3617dc-9f1d-475d-a2db-005b6bc2500c']
+            },
+            {
+                field: 'Email',
+                value: candidateEmail,
+                empFields: ['email', 'linkedGoogleEmail', 'applicantEmail'],
+                subFields: ['email', 'linkedGoogleEmail', 'applicantEmail', 'formData.email']
+            }
         ].filter(c => c.value && c.value.length >= 5);
 
-        // 2. Server-side Duplicate Checks
+        // 2. Server-side Duplicate Checks across BOTH employees AND onboarding_submissions (UDF-AUD-173)
         const duplicateMatches = [];
         for (const check of checks) {
-            for (const qf of check.queryFields) {
-                // Check employees
-                const empSnap = await db.collection('employees').where(qf, '==', check.value).limit(1).get();
-                if (!empSnap.empty) {
-                    const emp = empSnap.docs[0].data();
-                    if (!emp.deletedAt) {
+            let matchedEmp = false;
+            for (const qf of check.empFields) {
+                const empSnap = await db.collection('employees').where(qf, '==', check.value).limit(3).get();
+                for (const empDoc of empSnap.docs) {
+                    const emp = empDoc.data();
+                    if (!emp.deletedAt && !emp.isDeleted) {
                         const isRelieved = emp.isRelieved === true || emp.isActive === false;
-                        const empId = emp.employeeId || emp.portalId || empSnap.docs[0].id;
+                        const empId = emp.employeeId || emp.portalId || empDoc.id;
                         const empName = emp.applicantName || 'Employee';
                         const siteName = emp.siteName || emp.currentSiteId || 'N/A';
 
-                        if (!isRelieved) {
-                            duplicateMatches.push({
-                                matchType: 'EXISTING_ACTIVE_EMPLOYEE',
-                                matchedField: check.field,
-                                matchedValue: check.value,
-                                matchedId: empId,
-                                matchedName: empName,
-                                matchedSite: siteName,
-                                details: `Active employee (${empId} - ${empName}) already exists with this ${check.field}.`
-                            });
-                        } else {
-                            duplicateMatches.push({
-                                matchType: 'EX_EMPLOYEE_REHIRE',
-                                matchedField: check.field,
-                                matchedValue: check.value,
-                                matchedId: empId,
-                                matchedName: empName,
-                                matchedSite: siteName,
-                                relievingDate: emp.relievingDate || 'N/A',
-                                details: `Ex-employee (${empId} - ${empName}) relieved on ${emp.relievingDate || 'N/A'}.`
-                            });
-                        }
+                        duplicateMatches.push({
+                            matchType: !isRelieved ? 'EXISTING_ACTIVE_EMPLOYEE' : 'EX_EMPLOYEE_REHIRE',
+                            matchedField: check.field,
+                            matchedValue: check.value,
+                            matchedId: empId,
+                            matchedName: empName,
+                            matchedSite: siteName,
+                            ...(isRelieved ? { relievingDate: emp.relievingDate || 'N/A' } : {}),
+                            details: !isRelieved
+                                ? `Active employee (${empId} - ${empName}) already exists with this ${check.field}.`
+                                : `Ex-employee (${empId} - ${empName}) relieved on ${emp.relievingDate || 'N/A'}.`
+                        });
+                        matchedEmp = true;
                         break;
                     }
                 }
+                if (matchedEmp) break;
+            }
+
+            let matchedSub = false;
+            for (const sf of check.subFields) {
+                const subSnap = await db.collection('onboarding_submissions').where(sf, '==', check.value).limit(5).get();
+                for (const sDoc of subSnap.docs) {
+                    if (sDoc.id === submissionId) continue;
+                    const sd = sDoc.data() || {};
+                    if (sd.deletedAt || sd.isDeleted || sd.status === 'Archived' || sd.status === 'Rejected') continue;
+                    duplicateMatches.push({
+                        matchType: 'DUPLICATE_SUBMISSION',
+                        matchedField: check.field,
+                        matchedValue: check.value,
+                        matchedId: sd.employeeId || sDoc.id,
+                        submissionId: sDoc.id,
+                        matchedName: sd.applicantName || 'Candidate',
+                        matchedSite: sd.siteName || sd.siteId || 'N/A',
+                        details: `Duplicate submission (${sDoc.id} - ${sd.applicantName || 'Candidate'}) already exists with this ${check.field}.`
+                    });
+                    matchedSub = true;
+                    break;
+                }
+                if (matchedSub) break;
             }
         }
 
-        // 3. Stamp duplicate matches if found
+        // 3. Stamp BOTH duplicateMatches AND structured duplicateCheck (UDF-AUD-173)
         const updates = {};
         if (duplicateMatches.length > 0) {
+            const priorityOrder = { EXISTING_ACTIVE_EMPLOYEE: 0, DUPLICATE_SUBMISSION: 1, EX_EMPLOYEE_REHIRE: 2 };
+            const sorted = [...duplicateMatches].sort((a, b) => (priorityOrder[a.matchType] ?? 9) - (priorityOrder[b.matchType] ?? 9));
+            const primary = sorted[0];
             updates.duplicateMatches = duplicateMatches;
+            updates.duplicateCheck = {
+                isDuplicate: true,
+                matchType: primary.matchType,
+                matchedField: primary.matchedField,
+                matchedValue: primary.matchedValue,
+                matchedId: primary.matchedId,
+                submissionId: primary.submissionId || null,
+                matchedName: primary.matchedName,
+                matchedSite: primary.matchedSite,
+                details: primary.details,
+                matches: duplicateMatches
+            };
             console.log(`[TRIGGER: onSubmissionCreated] Stamped ${duplicateMatches.length} duplicate matches on ${submissionId}`);
         }
 
@@ -5149,70 +5968,17 @@ exports.processRequestReviewServer = secureOnCall(async (request) => {
     const db = admin.firestore();
     const uid = request.auth.uid;
     const token = request.auth.token || {};
-    if (token.isDisabled === true) {
-        throw new functions.https.HttpsError('permission-denied', 'Account is disabled.');
-    }
-    let isSuperAdmin = token.isSuperAdmin === true || token.roleId === 'super-admin' || token.roleId === 'role-super-admin';
 
-    // 1. Resolve caller details, permissions, and sites
-    let callerName = token.name || '';
-    let callerRoleId = token.roleId || '';
-    let callerRoleName = 'Admin';
-    let permissions = Array.isArray(token.permissions) ? [...token.permissions] : [];
-    let sitesManaged = Array.isArray(token.sitesManaged) ? [...token.sitesManaged] : [];
+    // 1. Resolve live Firestore caller details, permissions, and sites (UDF-AUD-10 / UDF-AUD-55)
+    const authz = await resolveStaffAuthz(db, uid, token, { includeSupervisorSites: true });
+    await assertPortalWritable(db, authz.isSuperAdmin);
 
-    if (!callerName || !callerRoleId || permissions.length === 0) {
-        const [saSnap, uSnap, stSnap] = await Promise.all([
-            db.collection('staff_accounts').doc(uid).get(),
-            db.collection('users').doc(uid).get(),
-            db.collection('staff').doc(uid).get()
-        ]);
-        const staffDoc = saSnap.exists ? saSnap.data() : (stSnap.exists ? stSnap.data() : (uSnap.exists ? uSnap.data() : null));
-        if (staffDoc) {
-            if (staffDoc.isDisabled === true || staffDoc.isActive === false) {
-                throw new functions.https.HttpsError('permission-denied', 'Account is disabled or inactive.');
-            }
-            callerName = callerName || staffDoc.name || staffDoc.fullName || staffDoc.displayName || 'Admin';
-            callerRoleId = callerRoleId || staffDoc.roleId || 'admin';
-            if (Array.isArray(staffDoc.sitesManaged)) {
-                sitesManaged = Array.from(new Set([...sitesManaged, ...staffDoc.sitesManaged]));
-            }
-        }
-    }
-    if (!callerName) callerName = 'Admin';
-    if (callerRoleId) {
-        const roleSnap = await db.collection('roles').doc(callerRoleId).get();
-        if (roleSnap.exists) {
-            const rData = roleSnap.data();
-            callerRoleName = rData.name || callerRoleId;
-            if (Array.isArray(rData.permissions)) {
-                permissions = Array.from(new Set([...permissions, ...rData.permissions]));
-            }
-        }
-    }
+    const isSuperAdmin = authz.isSuperAdmin;
+    const callerName = authz.name;
+    const callerRoleId = authz.roleId;
+    const callerRoleName = authz.roleName;
+    const permissions = authz.permissions;
 
-    // Apply per-user permission overrides from staff_accounts
-    try {
-        const saSnapCheck = await db.collection('staff_accounts').doc(uid).get();
-        if (saSnapCheck.exists) {
-            const saData = saSnapCheck.data();
-            if (saData.permissionOverrides && typeof saData.permissionOverrides === 'object') {
-                for (const [pKey, pVal] of Object.entries(saData.permissionOverrides)) {
-                    if (pVal === true && !permissions.includes(pKey)) {
-                        permissions.push(pKey);
-                    } else if (pVal === false) {
-                        permissions = permissions.filter(p => p !== pKey);
-                    }
-                }
-            }
-        }
-    } catch (overrideErr) {
-        console.warn(`[processRequestReviewServer] Could not load staff overrides for ${uid}:`, overrideErr.message);
-    }
-
-    if (callerRoleId === 'super-admin' || callerRoleId === 'role-super-admin') {
-        isSuperAdmin = true;
-    }
     // SEC: Only SuperAdmin can execute an approval bypass (UDF-AUD-29)
     if (Boolean(isBypass) && !isSuperAdmin) {
         throw new functions.https.HttpsError('permission-denied', 'Only SuperAdmin can execute an approval bypass.');
@@ -5249,55 +6015,76 @@ exports.processRequestReviewServer = secureOnCall(async (request) => {
         throw new functions.https.HttpsError('not-found', `${modId} request "${requestId}" not found.`);
     }
     const reqData = reqSnap.data();
+
+    // Reject duplicate APPROVE / REJECT replays on already-finalized requests (UDF-AUD-466)
+    if ((normalizedAction === 'APPROVE' || normalizedAction === 'REJECT') && (reqData.status === 'Approved' || reqData.status === 'Rejected')) {
+        throw new functions.https.HttpsError('failed-precondition', `Request is already ${reqData.status}. Revert before re-processing.`);
+    }
+
     const siteId = reqData.siteId || '';
 
-    // 4. Site authorization check
-    if (siteId && !isSuperAdmin) {
+    // 4. Site authorization check (UDF-AUD-10)
+    if (!isSuperAdmin) {
         const hasGlobalScope = permissions.includes('EMPLOYEES_VIEW_SCOPE_ALL') ||
             permissions.includes('SUBMISSIONS_VIEW_SCOPE_ALL') ||
             permissions.includes('MANAGE_SITES') ||
             permissions.includes('MANAGE_ALL_SITES') ||
             permissions.includes(`${modId}_VIEW_SCOPE_ALL`);
 
-        let siteAuthorized = hasGlobalScope || sitesManaged.includes(siteId);
-
-        if (!siteAuthorized) {
-            const sitesSnap = await db.collection('settings').doc('sites').get();
-            if (sitesSnap.exists) {
-                const siteList = sitesSnap.data().sites || [];
-                const targetSite = siteList.find(s => s && s.id === siteId);
-                if (targetSite) {
-                    const supIds = Array.isArray(targetSite.supervisorIds) ? targetSite.supervisorIds : [targetSite.supervisorId].filter(Boolean);
-                    if (supIds.includes(uid)) {
-                        siteAuthorized = true;
-                    }
-                }
-            }
-        }
-
-        if (!siteAuthorized) {
-            throw new functions.https.HttpsError('permission-denied', `You do not have management authority for site "${siteId}".`);
+        if (!hasGlobalScope && (!siteId || !authz.sitesManaged.includes(siteId))) {
+            throw new functions.https.HttpsError('permission-denied', `You do not have management authority for site "${siteId || 'Unassigned'}".`);
         }
     }
 
-    // 5. Workflow level progression
-    const wfSnap = await db.collection('settings').doc('workflows').get();
+    // 5. Workflow level progression (synchronized with workflowHelper.ts isRoleAssignedToSite — UDF-AUD-55)
+    const [wfSnap, sitesSnap, rolesSnap, staffSnap] = await Promise.all([
+        db.collection('settings').doc('workflows').get(),
+        db.collection('settings').doc('sites').get(),
+        db.collection('roles').get(),
+        db.collection('staff_accounts').get()
+    ]);
+
     const wfConfigs = wfSnap.exists ? (wfSnap.data().configs || []) : [];
     const wfConfig = wfConfigs.find(c => c && c.moduleId === modId);
     const levels = wfConfig && Array.isArray(wfConfig.levels) ? wfConfig.levels : [];
     const maxLevels = levels.length > 0 ? Math.max(...levels.map(l => l.level)) : 1;
     const currentLevel = Number(reqData.currentLevel) || 1;
 
-    // SEC: Verify caller is authorized for the current workflow level if roles are configured
+    const siteList = sitesSnap.exists ? (sitesSnap.data().sites || []) : [];
+    const targetSite = siteId ? siteList.find(s => s && s.id === siteId) : null;
+    const rolesMap = new Map();
+    rolesSnap.forEach(d => rolesMap.set(d.id, d.data()));
+    const activeStaffList = [];
+    staffSnap.forEach(d => {
+        const s = d.data();
+        if (s && s.isDisabled !== true && s.isActive !== false) {
+            activeStaffList.push({ id: d.id, uid: d.id, ...s });
+        }
+    });
+
+    // SEC: Verify caller is authorized for the effective active workflow level for this site (UDF-AUD-55)
     if (!isSuperAdmin && levels.length > 0) {
-        const currentLevelConfig = levels.find(l => l.level === currentLevel);
-        if (currentLevelConfig && currentLevelConfig.roleId) {
-            if (callerRoleId !== currentLevelConfig.roleId) {
-                throw new functions.https.HttpsError(
-                    'permission-denied',
-                    `Your role (${callerRoleName || callerRoleId}) is not authorized to act on Level ${currentLevel} of this request.`
-                );
-            }
+        let effectiveLvl = currentLevel;
+        let currentLevelConfig = levels.find(l => l.level === effectiveLvl);
+        while (
+            effectiveLvl < maxLevels &&
+            currentLevelConfig &&
+            currentLevelConfig.roleId &&
+            !isRoleAssignedToSiteServer(currentLevelConfig.roleId, targetSite, activeStaffList, rolesMap, modId)
+        ) {
+            effectiveLvl++;
+            currentLevelConfig = levels.find(l => l.level === effectiveLvl);
+        }
+        if (
+            currentLevelConfig &&
+            currentLevelConfig.roleId &&
+            isRoleAssignedToSiteServer(currentLevelConfig.roleId, targetSite, activeStaffList, rolesMap, modId) &&
+            callerRoleId !== currentLevelConfig.roleId
+        ) {
+            throw new functions.https.HttpsError(
+                'permission-denied',
+                `Your role (${callerRoleName || callerRoleId}) is not authorized to act on Level ${effectiveLvl} of this request.`
+            );
         }
     }
 
@@ -5306,109 +6093,48 @@ exports.processRequestReviewServer = secureOnCall(async (request) => {
     let nextLevelRoleId = null;
     let isProcessed = reqData.isProcessed;
 
-    const historyEntry = {
-        level: currentLevel,
-        actionBy: callerName,
-        actionByRole: callerRoleName,
-        timestamp: new Date().toISOString(),
-        status: normalizedAction === 'APPROVE' ? 'Approved' : (normalizedAction === 'REJECT' ? 'Rejected' : 'Reverted'),
-        comments: comment || (normalizedAction === 'REVERT' ? `Reverted to Level ${targetLevel || 1}` : '')
-    };
-
-    const sideEffects = [];
-
     if (normalizedAction === 'REJECT') {
         newStatus = 'Rejected';
     } else if (normalizedAction === 'REVERT') {
-        newStatus = 'Pending';
-        newLevel = Number(targetLevel) || 1;
-
-        // If reverting an already approved leave request, refund the deducted days!
-        if (collectionName === 'leave_requests' && reqData.status === 'Approved') {
-            const [sY, sM, sD] = String(reqData.startDate || '').split('-').map(Number);
-            const [eY, eM, eD] = String(reqData.endDate || '').split('-').map(Number);
-            if (!isNaN(sY) && !isNaN(eY)) {
-                const daysTaken = Math.round((Date.UTC(eY, eM - 1, eD) - Date.UTC(sY, sM - 1, sD)) / (1000 * 3600 * 24)) + 1;
-                const keyMap = {
-                    'Casual Leave': 'casual',
-                    'Sick Leave': 'sick',
-                    'Earned Leave': 'earned',
-                    'Privilege Leave': 'privilege'
-                };
-                const balanceKey = keyMap[reqData.leaveType] || String(reqData.leaveType || '').toLowerCase();
-                sideEffects.push(async (batch) => {
-                    const empSnap = await resolveEmployeeDocAdmin(db, reqData.employeeId);
-                    if (empSnap && empSnap.exists) {
-                        batch.update(empSnap.ref, {
-                            [`leaveBalance.${balanceKey}`]: admin.firestore.FieldValue.increment(daysTaken)
-                        });
-                    }
-                });
+        // Clamp REVERT targetLevel strictly backwards to prevent forward level jumping (UDF-AUD-466)
+        const requestedTarget = Number(targetLevel) || 1;
+        if (reqData.status === 'Pending') {
+            if (currentLevel <= 1) {
+                throw new functions.https.HttpsError('failed-precondition', 'Pending request is already at Level 1 and cannot be reverted further.');
             }
-        } else if (collectionName === 'resignations' && (reqData.status === 'Approved' || reqData.resignationStatus === 'Relieved' || reqData.resignationStatus === 'Notice Period')) {
-            sideEffects.push(async (batch) => {
-                const empSnap = await resolveEmployeeDocAdmin(db, reqData.employeeId);
-                if (empSnap && empSnap.exists) {
-                    const empData = empSnap.data();
-                    batch.update(empSnap.ref, {
-                        isActive: true,
-                        status: 'Active',
-                        isRelieved: false,
-                        resignationStatus: 'Active',
-                        relievingDate: admin.firestore.FieldValue.delete(),
-                        pendingRelievingDate: admin.firestore.FieldValue.delete(),
-                        relievingReason: admin.firestore.FieldValue.delete(),
-                        relievingRemarks: admin.firestore.FieldValue.delete()
-                    });
-                    const linkedUid = empData.linkedUid || empData.uid || empData.portalId || empData.ownerUid;
-                    if (linkedUid && linkedUid.length > 5) {
-                        try {
-                            await admin.auth().updateUser(linkedUid, { disabled: false });
-                        } catch (authErr) {
-                            console.warn(`[processRequestReviewServer] Could not re-enable auth for ${linkedUid}:`, authErr.message);
-                        }
-                    }
-                }
-                const subSnap = await resolveSubmissionDocAdmin(db, reqData.employeeId, reqData.submissionId);
-                if (subSnap && subSnap.exists) {
-                    batch.update(subSnap.ref, {
-                        isActive: true,
-                        status: 'Approved',
-                        isRelieved: false,
-                        resignationStatus: 'Active',
-                        relievingDate: admin.firestore.FieldValue.delete()
-                    });
-                }
-            });
-        } else if (collectionName === 'account_updates' && reqData.status === 'Approved' && reqData.previousValue !== undefined && reqData.fieldId) {
-            const fieldId = reqData.fieldId;
-            const prevVal = reqData.previousValue;
-            sideEffects.push(async (batch) => {
-                const empSnap = await resolveEmployeeDocAdmin(db, reqData.employeeId);
-                if (empSnap && empSnap.exists) {
-                    batch.update(empSnap.ref, {
-                        [`profileData.${fieldId}`]: prevVal,
-                        [`data.${fieldId}`]: prevVal,
-                        lastUpdated: new Date().toISOString()
-                    });
-                }
-            });
+            const maxAllowedRevert = currentLevel - 1;
+            if (!isSuperAdmin && requestedTarget > maxAllowedRevert) {
+                throw new functions.https.HttpsError('permission-denied', `Cannot jump forward to Level ${requestedTarget} during REVERT.`);
+            }
+            newLevel = Math.max(1, Math.min(requestedTarget, maxAllowedRevert));
+        } else {
+            // Reverting an Approved / Rejected request back to Pending
+            newLevel = Math.max(1, Math.min(requestedTarget, currentLevel));
         }
+        newStatus = 'Pending';
     } else if (normalizedAction === 'APPROVE') {
         if (!effectiveBypass && currentLevel < maxLevels) {
-            // Advance to next workflow level that has an assigned role
+            // Advance to next workflow level whose role is actually assigned to this site (UDF-AUD-55)
             let nextLvl = currentLevel + 1;
-            let foundNext = levels.find(l => l.level === nextLvl && l.roleId);
+            let foundNext = levels.find(l =>
+                l.level === nextLvl &&
+                l.roleId &&
+                isRoleAssignedToSiteServer(l.roleId, targetSite, activeStaffList, rolesMap, modId)
+            );
             while (!foundNext && nextLvl < maxLevels) {
                 nextLvl++;
-                foundNext = levels.find(l => l.level === nextLvl && l.roleId);
+                foundNext = levels.find(l =>
+                    l.level === nextLvl &&
+                    l.roleId &&
+                    isRoleAssignedToSiteServer(l.roleId, targetSite, activeStaffList, rolesMap, modId)
+                );
             }
             if (foundNext) {
                 newLevel = nextLvl;
                 newStatus = 'Pending';
                 nextLevelRoleId = foundNext.roleId;
             } else {
-                // No higher active levels configured, advance directly to Final Approval
+                // No higher assigned levels configured for this site -> Final Approval
                 newStatus = 'Approved';
                 newLevel = maxLevels;
             }
@@ -5417,178 +6143,190 @@ exports.processRequestReviewServer = secureOnCall(async (request) => {
             newStatus = 'Approved';
             newLevel = maxLevels;
         }
+    }
 
-        if (newStatus === 'Approved') {
-            if (collectionName === 'leave_requests') {
-                const [sY, sM, sD] = String(reqData.startDate || '').split('-').map(Number);
-                const [eY, eM, eD] = String(reqData.endDate || '').split('-').map(Number);
-                if (!isNaN(sY) && !isNaN(eY)) {
-                    const daysTaken = Math.round((Date.UTC(eY, eM - 1, eD) - Date.UTC(sY, sM - 1, sD)) / (1000 * 3600 * 24)) + 1;
-                    const keyMap = {
-                        'Casual Leave': 'casual',
-                        'Sick Leave': 'sick',
-                        'Earned Leave': 'earned',
-                        'Privilege Leave': 'privilege'
-                    };
-                    const balanceKey = keyMap[reqData.leaveType] || String(reqData.leaveType || '').toLowerCase();
-                    sideEffects.push(async (batch) => {
-                        const empSnap = await resolveEmployeeDocAdmin(db, reqData.employeeId);
-                        if (empSnap && empSnap.exists) {
-                            const empData = empSnap.data();
-                            const currentBal = empData.leaveBalance && empData.leaveBalance[balanceKey] !== undefined
-                                ? Number(empData.leaveBalance[balanceKey])
-                                : null;
-                            if (currentBal !== null && !isNaN(currentBal)) {
-                                batch.update(empSnap.ref, {
-                                    [`leaveBalance.${balanceKey}`]: admin.firestore.FieldValue.increment(-daysTaken)
-                                });
-                            } else {
-                                // Balance not explicitly initialized yet on employee record.
-                                // Fetch policy default quota or fall back to 12 (UDF-AUD-44)
-                                let defaultQuota = 12;
-                                try {
-                                    const polSnap = await db.collection('settings').doc('leave_policy').get();
-                                    if (polSnap.exists && Array.isArray(polSnap.data().leaveTypes)) {
-                                        const matchedType = polSnap.data().leaveTypes.find(lt => 
-                                            (lt.typeId && lt.typeId.toLowerCase() === balanceKey.toLowerCase()) ||
-                                            (lt.label && (lt.label.toLowerCase().includes(balanceKey) || balanceKey.includes(lt.label.toLowerCase())))
-                                        );
-                                        if (matchedType && typeof matchedType.defaultQuota === 'number') {
-                                            defaultQuota = matchedType.defaultQuota;
-                                        }
-                                    }
-                                } catch (e) {
-                                    console.warn('[processRequestReviewServer] Could not fetch leave policy:', e.message);
-                                }
-                                const newRemaining = Math.max(0, defaultQuota - daysTaken);
-                                batch.update(empSnap.ref, {
-                                    [`leaveBalance.${balanceKey}`]: newRemaining
-                                });
-                            }
-                        }
-                    });
+    const historyEntry = {
+        level: currentLevel,
+        actionBy: callerName,
+        actionByRole: callerRoleName,
+        timestamp: new Date().toISOString(),
+        status: normalizedAction === 'APPROVE' ? 'Approved' : (normalizedAction === 'REJECT' ? 'Rejected' : 'Reverted'),
+        comments: comment || (normalizedAction === 'REVERT' ? `Reverted to Level ${newLevel}` : '')
+    };
+
+    const empSnap = await resolveEmployeeDocAdmin(db, reqData.employeeId);
+    const subSnap = (empSnap && empSnap.exists)
+        ? await resolveSubmissionDocAdmin(db, reqData.employeeId, empSnap.id)
+        : await resolveSubmissionDocAdmin(db, reqData.employeeId, reqData.submissionId);
+    const authToggleTasks = [];
+    const postTxEffects = [];
+
+    if (normalizedAction === 'REVERT') {
+        if (collectionName === 'leave_requests' && reqData.status === 'Approved') {
+            const [sY, sM, sD] = String(reqData.startDate || '').split('-').map(Number);
+            const [eY, eM, eD] = String(reqData.endDate || '').split('-').map(Number);
+            if (!isNaN(sY) && !isNaN(eY) && empSnap && empSnap.exists) {
+                const daysTaken = Math.round((Date.UTC(eY, eM - 1, eD) - Date.UTC(sY, sM - 1, sD)) / (1000 * 3600 * 24)) + 1;
+                const keyMap = { 'Casual Leave': 'casual', 'Sick Leave': 'sick', 'Earned Leave': 'earned', 'Privilege Leave': 'privilege' };
+                const balanceKey = keyMap[reqData.leaveType] || String(reqData.leaveType || '').toLowerCase();
+                postTxEffects.push({ type: 'LEAVE_REFUND', daysTaken, balanceKey });
+            }
+        } else if (collectionName === 'resignations' && (reqData.status === 'Approved' || reqData.resignationStatus === 'Relieved' || reqData.resignationStatus === 'Notice Period')) {
+            if (empSnap && empSnap.exists) {
+                const empData = empSnap.data();
+                postTxEffects.push({
+                    type: 'UPDATE_EMP',
+                    updates: {
+                        isActive: true,
+                        status: 'Active',
+                        isRelieved: false,
+                        resignationStatus: 'Active',
+                        relievingDate: admin.firestore.FieldValue.delete(),
+                        pendingRelievingDate: admin.firestore.FieldValue.delete(),
+                        relievingReason: admin.firestore.FieldValue.delete(),
+                        relievingRemarks: admin.firestore.FieldValue.delete()
+                    }
+                });
+                const linkedUid = empData.linkedUid || empData.uid || empData.portalId || empData.ownerUid;
+                if (linkedUid && linkedUid.length > 5) {
+                    authToggleTasks.push({ uid: linkedUid, disabled: false });
                 }
-            } else if (collectionName === 'account_updates') {
-                const fieldId = reqData.fieldId;
-                const requestedValue = reqData.requestedValue;
-                if (fieldId) {
-                    sideEffects.push(async (batch) => {
-                        const empSnap = await resolveEmployeeDocAdmin(db, reqData.employeeId);
-                        if (empSnap && empSnap.exists) {
-                            const empUpdates = {
-                                [`profileData.${fieldId}`]: requestedValue,
-                                [`data.${fieldId}`]: requestedValue,
-                                lastUpdated: new Date().toISOString()
-                            };
-
-                            // Comprehensive matching: field ID, label, name, and standard UUIDs
-                            const checkText = `${fieldId} ${reqData.fieldLabel || ''} ${reqData.fieldName || ''}`.toLowerCase();
-                            if (/pan/i.test(checkText)) empUpdates.panNumber = String(requestedValue).toUpperCase().trim();
-                            if (/aadhaar|aadhar/i.test(checkText)) empUpdates.aadhaarNumber = String(requestedValue).replace(/\s+/g, '');
-                            if (/uan/i.test(checkText)) empUpdates.uanNumber = String(requestedValue).replace(/\s+/g, '');
-                            if (/esic/i.test(checkText)) empUpdates.esicNumber = String(requestedValue).trim();
-                            if (/phone|mobile/i.test(checkText)) empUpdates.phoneNumber = String(requestedValue).trim();
-                            if (/\bname\b|applicant/i.test(checkText) && !/father|mother|spouse|guardian|nominee/i.test(checkText)) {
-                                empUpdates.applicantName = requestedValue;
-                            }
-                            if (/bank\s*acc|account\s*num/i.test(checkText)) empUpdates.bankAccountNumber = requestedValue;
-                            if (/ifsc/i.test(checkText)) empUpdates.ifscCode = String(requestedValue).toUpperCase().trim();
-
-                            batch.update(empSnap.ref, empUpdates);
-
-                            const subSnap = await resolveSubmissionDocAdmin(db, reqData.employeeId, empSnap.id);
-                            if (subSnap && subSnap.exists) {
-                                const subUpdates = {
-                                    [`formData.${fieldId}`]: requestedValue,
-                                    [`data.${fieldId}`]: requestedValue,
-                                    lastUpdated: new Date().toISOString()
-                                };
-                                if (empUpdates.panNumber) subUpdates.panNumber = empUpdates.panNumber;
-                                if (empUpdates.aadhaarNumber) subUpdates.aadhaarNumber = empUpdates.aadhaarNumber;
-                                if (empUpdates.uanNumber) subUpdates.uanNumber = empUpdates.uanNumber;
-                                if (empUpdates.esicNumber) subUpdates.esicNumber = empUpdates.esicNumber;
-                                if (empUpdates.phoneNumber) subUpdates.phoneNumber = empUpdates.phoneNumber;
-                                if (empUpdates.applicantName) subUpdates.applicantName = empUpdates.applicantName;
-
-                                batch.update(subSnap.ref, subUpdates);
-                            }
-                        }
-                    });
-                }
-            } else if (collectionName === 'resignations') {
-                const effectiveRelDate = updatedRelievingDate || reqData.relievingDate;
-                const today = new Date();
-                today.setHours(23, 59, 59, 999);
-                const relDateObj = new Date(effectiveRelDate);
-                const isPastOrToday = !isNaN(relDateObj.getTime()) && relDateObj <= today;
-
-                sideEffects.push(async (batch) => {
-                    const empSnap = await resolveEmployeeDocAdmin(db, reqData.employeeId);
-                    if (empSnap && empSnap.exists) {
-                        if (isPastOrToday) {
-                            batch.update(empSnap.ref, {
-                                isActive: false,
-                                status: 'Relieved',
-                                isRelieved: true,
-                                assignedSiteIds: [],
-                                activeAssignments: [],
-                                relievingDate: effectiveRelDate,
-                                relievingReason: reqData.reason || 'Resignation'
-                            });
-                            isProcessed = true;
-
-                            // Disable Firebase Auth account
-                            const empData = empSnap.data();
-                            const linkedUid = empData.linkedUid || empData.uid || empData.portalId || empData.ownerUid;
-                            if (linkedUid && linkedUid !== 'none' && linkedUid.length > 5) {
-                                try {
-                                    await admin.auth().updateUser(linkedUid, { disabled: true });
-                                } catch (authErr) {
-                                    console.warn(`[processRequestReviewServer] Could not disable auth for ${linkedUid}:`, authErr.message);
-                                }
-                            }
-                        } else {
-                            batch.update(empSnap.ref, {
-                                resignationStatus: 'Notice Period',
-                                pendingRelievingDate: effectiveRelDate,
-                                relievingDate: effectiveRelDate,
-                                relievingReason: reqData.reason || 'Resignation'
-                            });
-                            isProcessed = false;
-                        }
-
-                        const subSnap = await resolveSubmissionDocAdmin(db, reqData.employeeId, empSnap.id);
-                        if (subSnap && subSnap.exists) {
-                            if (isPastOrToday) {
-                                batch.update(subSnap.ref, {
-                                    isActive: false,
-                                    status: 'Relieved',
-                                    isRelieved: true,
-                                    assignedSiteIds: [],
-                                    activeAssignments: [],
-                                    relievingDate: effectiveRelDate,
-                                    relievingReason: reqData.reason || 'Resignation'
-                                });
-                            } else {
-                                batch.update(subSnap.ref, {
-                                    resignationStatus: 'Notice Period',
-                                    pendingRelievingDate: effectiveRelDate,
-                                    relievingDate: effectiveRelDate,
-                                    relievingReason: reqData.reason || 'Resignation'
-                                });
-                            }
-                        }
+            }
+            if (subSnap && subSnap.exists) {
+                postTxEffects.push({
+                    type: 'UPDATE_SUB',
+                    updates: {
+                        isActive: true,
+                        status: 'Approved',
+                        isRelieved: false,
+                        resignationStatus: 'Active',
+                        relievingDate: admin.firestore.FieldValue.delete()
+                    }
+                });
+            }
+        } else if (collectionName === 'account_updates' && reqData.status === 'Approved' && reqData.previousValue !== undefined && reqData.fieldId) {
+            if (empSnap && empSnap.exists) {
+                postTxEffects.push({
+                    type: 'UPDATE_EMP',
+                    updates: {
+                        [`profileData.${reqData.fieldId}`]: reqData.previousValue,
+                        [`data.${reqData.fieldId}`]: reqData.previousValue,
+                        lastUpdated: new Date().toISOString()
                     }
                 });
             }
         }
-    }
+    } else if (normalizedAction === 'APPROVE' && newStatus === 'Approved') {
+        if (collectionName === 'leave_requests') {
+            const [sY, sM, sD] = String(reqData.startDate || '').split('-').map(Number);
+            const [eY, eM, eD] = String(reqData.endDate || '').split('-').map(Number);
+            if (!isNaN(sY) && !isNaN(eY) && empSnap && empSnap.exists) {
+                const daysTaken = Math.round((Date.UTC(eY, eM - 1, eD) - Date.UTC(sY, sM - 1, sD)) / (1000 * 3600 * 24)) + 1;
+                const keyMap = { 'Casual Leave': 'casual', 'Sick Leave': 'sick', 'Earned Leave': 'earned', 'Privilege Leave': 'privilege' };
+                const balanceKey = keyMap[reqData.leaveType] || String(reqData.leaveType || '').toLowerCase();
+                let defaultQuota = 12;
+                try {
+                    const polSnap = await db.collection('settings').doc('leave_policy').get();
+                    if (polSnap.exists && Array.isArray(polSnap.data().leaveTypes)) {
+                        const matchedType = polSnap.data().leaveTypes.find(lt =>
+                            (lt.typeId && lt.typeId.toLowerCase() === balanceKey.toLowerCase()) ||
+                            (lt.label && (lt.label.toLowerCase().includes(balanceKey) || balanceKey.includes(lt.label.toLowerCase())))
+                        );
+                        if (matchedType && typeof matchedType.defaultQuota === 'number') {
+                            defaultQuota = matchedType.defaultQuota;
+                        }
+                    }
+                } catch (e) {
+                    console.warn('[processRequestReviewServer] Could not fetch leave policy:', e.message);
+                }
+                postTxEffects.push({ type: 'LEAVE_DEDUCT', daysTaken, balanceKey, defaultQuota });
+            }
+        } else if (collectionName === 'account_updates' && reqData.fieldId && empSnap && empSnap.exists) {
+            const fieldId = reqData.fieldId;
+            const requestedValue = reqData.requestedValue;
+            const empUpdates = {
+                [`profileData.${fieldId}`]: requestedValue,
+                [`data.${fieldId}`]: requestedValue,
+                lastUpdated: new Date().toISOString()
+            };
+            const checkText = `${fieldId} ${reqData.fieldLabel || ''} ${reqData.fieldName || ''}`.toLowerCase();
+            if (/pan/i.test(checkText)) empUpdates.panNumber = String(requestedValue).toUpperCase().trim();
+            if (/aadhaar|aadhar/i.test(checkText)) empUpdates.aadhaarNumber = String(requestedValue).replace(/\s+/g, '');
+            if (/uan/i.test(checkText)) empUpdates.uanNumber = String(requestedValue).replace(/\s+/g, '');
+            if (/esic/i.test(checkText)) empUpdates.esicNumber = String(requestedValue).trim();
+            if (/phone|mobile/i.test(checkText)) empUpdates.phoneNumber = String(requestedValue).trim();
+            if (/\bname\b|applicant/i.test(checkText) && !/father|mother|spouse|guardian|nominee/i.test(checkText)) {
+                empUpdates.applicantName = requestedValue;
+            }
+            if (/bank\s*acc|account\s*num/i.test(checkText)) empUpdates.bankAccountNumber = requestedValue;
+            if (/ifsc/i.test(checkText)) empUpdates.ifscCode = String(requestedValue).toUpperCase().trim();
+            postTxEffects.push({ type: 'UPDATE_EMP', updates: empUpdates });
 
-    // 6. Execute atomic batch write
-    const batch = db.batch();
+            if (subSnap && subSnap.exists) {
+                const subUpdates = {
+                    [`formData.${fieldId}`]: requestedValue,
+                    [`data.${fieldId}`]: requestedValue,
+                    lastUpdated: new Date().toISOString()
+                };
+                if (empUpdates.panNumber) subUpdates.panNumber = empUpdates.panNumber;
+                if (empUpdates.aadhaarNumber) subUpdates.aadhaarNumber = empUpdates.aadhaarNumber;
+                if (empUpdates.uanNumber) subUpdates.uanNumber = empUpdates.uanNumber;
+                if (empUpdates.esicNumber) subUpdates.esicNumber = empUpdates.esicNumber;
+                if (empUpdates.phoneNumber) subUpdates.phoneNumber = empUpdates.phoneNumber;
+                if (empUpdates.applicantName) subUpdates.applicantName = empUpdates.applicantName;
+                postTxEffects.push({ type: 'UPDATE_SUB', updates: subUpdates });
+            }
+        } else if (collectionName === 'resignations' && empSnap && empSnap.exists) {
+            const effectiveRelDate = updatedRelievingDate || reqData.relievingDate;
+            const today = new Date();
+            today.setHours(23, 59, 59, 999);
+            const relDateObj = new Date(effectiveRelDate);
+            const isPastOrToday = !isNaN(relDateObj.getTime()) && relDateObj <= today;
+            const empData = empSnap.data();
 
-    for (const effect of sideEffects) {
-        await effect(batch);
+            if (isPastOrToday) {
+                const lastSite = empData.currentSiteId || empData.siteId || empData.lastSiteId || null;
+                postTxEffects.push({
+                    type: 'UPDATE_EMP',
+                    updates: {
+                        isActive: false,
+                        status: 'Relieved',
+                        isRelieved: true,
+                        lastSiteId: lastSite,
+                        previousSiteId: lastSite,
+                        currentSiteId: null,
+                        assignedSiteIds: [],
+                        activeAssignments: [],
+                        relievingDate: effectiveRelDate,
+                        relievingReason: reqData.reason || 'Resignation'
+                    }
+                });
+                isProcessed = true;
+                const linkedUid = empData.linkedUid || empData.uid || empData.portalId || empData.ownerUid;
+                if (linkedUid && linkedUid !== 'none' && linkedUid.length > 5) {
+                    authToggleTasks.push({ uid: linkedUid, disabled: true });
+                }
+            } else {
+                postTxEffects.push({
+                    type: 'UPDATE_EMP',
+                    updates: {
+                        resignationStatus: 'Notice Period',
+                        pendingRelievingDate: effectiveRelDate,
+                        relievingDate: effectiveRelDate,
+                        relievingReason: reqData.reason || 'Resignation'
+                    }
+                });
+                isProcessed = false;
+            }
+            if (subSnap && subSnap.exists) {
+                postTxEffects.push({
+                    type: 'UPDATE_SUB',
+                    updates: isPastOrToday
+                        ? { isActive: false, status: 'Relieved', isRelieved: true, currentSiteId: null, assignedSiteIds: [], activeAssignments: [], relievingDate: effectiveRelDate, relievingReason: reqData.reason || 'Resignation' }
+                        : { resignationStatus: 'Notice Period', pendingRelievingDate: effectiveRelDate, relievingDate: effectiveRelDate, relievingReason: reqData.reason || 'Resignation' }
+                });
+            }
+        }
     }
 
     const reqUpdates = {
@@ -5601,72 +6339,116 @@ exports.processRequestReviewServer = secureOnCall(async (request) => {
     if (updatedRelievingDate) reqUpdates.relievingDate = updatedRelievingDate;
     if (typeof isProcessed === 'boolean') reqUpdates.isProcessed = isProcessed;
 
-    batch.update(reqRef, reqUpdates);
-
-    // Append-only Audit Log
+    // 6. Execute atomic transaction preventing concurrent double approval/leave deduction (UDF-AUD-466)
     const auditRef = db.collection('audit_logs').doc();
-    batch.set(auditRef, {
-        action: normalizedAction === 'APPROVE' ? 'APPROVAL' : (normalizedAction === 'REJECT' ? 'REJECTION' : 'STATUS_CHANGE'),
-        actionType: normalizedAction === 'APPROVE' ? 'APPROVAL' : (normalizedAction === 'REJECT' ? 'REJECTION' : 'STATUS_CHANGE'),
-        module: modId,
-        targetModule: modId,
-        targetId: requestId,
-        actorId: uid,
-        actorName: callerName,
-        details: `${normalizedAction} on ${modId} request for ${reqData.employeeName || reqData.employeeId} (${requestId}) - Status: ${newStatus}, Level: ${newLevel}`,
-        timestamp: admin.firestore.FieldValue.serverTimestamp()
-    });
-
-    // In-App Notification to Employee
     const notifRef = db.collection('notifications').doc();
-    let empMsg = `Your ${modId.replace('_', ' ')} request status is now ${newStatus}.`;
-    if (normalizedAction === 'APPROVE') {
-        empMsg = newStatus === 'Approved'
-            ? `Your ${reqData.leaveType || modId.replace('_', ' ')} request has been fully approved.`
-            : `Your ${reqData.leaveType || modId.replace('_', ' ')} request was approved at Level ${currentLevel} (now Level ${newLevel}).`;
-    } else if (normalizedAction === 'REJECT') {
-        empMsg = `Your ${reqData.leaveType || modId.replace('_', ' ')} request was rejected.`;
-    } else if (normalizedAction === 'REVERT') {
-        empMsg = `Your ${reqData.leaveType || modId.replace('_', ' ')} request was reverted to Level ${newLevel}.`;
-    }
+    const nextNotifRef = nextLevelRoleId ? db.collection('notifications').doc() : null;
 
-    const notifLinks = {
-        'leave_requests': 'EMPLOYEE_LEAVE_REQUESTS',
-        'account_updates': 'EMPLOYEE_ACCOUNT_UPDATES',
-        'resignations': 'EMPLOYEE_RESIGNATION'
-    };
+    await db.runTransaction(async (tx) => {
+        const freshReqSnap = await tx.get(reqRef);
+        if (!freshReqSnap.exists) {
+            throw new functions.https.HttpsError('not-found', `${modId} request "${requestId}" not found.`);
+        }
+        const freshData = freshReqSnap.data() || {};
+        if ((normalizedAction === 'APPROVE' || normalizedAction === 'REJECT') && (freshData.status === 'Approved' || freshData.status === 'Rejected')) {
+            throw new functions.https.HttpsError('failed-precondition', `Request is already ${freshData.status}. Revert before re-processing.`);
+        }
+        if (freshData.status !== reqData.status || Number(freshData.currentLevel || 1) !== currentLevel) {
+            throw new functions.https.HttpsError('aborted', 'Request state changed concurrently. Please refresh and retry.');
+        }
 
-    const adminNotifLinks = {
-        'leave_requests': 'ADMIN_PORTAL_LEAVE_MANAGEMENT',
-        'account_updates': 'ADMIN_PORTAL_ACCOUNT_UPDATE_MANAGEMENT',
-        'resignations': 'ADMIN_PORTAL_RESIGNATION_MANAGEMENT'
-    };
+        let empTxSnap = null;
+        if (empSnap && empSnap.exists) {
+            empTxSnap = await tx.get(empSnap.ref);
+        }
 
-    batch.set(notifRef, {
-        targetUserId: reqData.employeeId,
-        message: empMsg,
-        type: newStatus === 'Approved' ? 'success' : (newStatus === 'Rejected' ? 'error' : 'info'),
-        link: notifLinks[collectionName] || 'EMPLOYEE_DASHBOARD',
-        read: false,
-        createdAt: admin.firestore.FieldValue.serverTimestamp(),
-        timestamp: new Date().toISOString()
-    });
+        for (const eff of postTxEffects) {
+            if (eff.type === 'LEAVE_DEDUCT' && empTxSnap && empTxSnap.exists) {
+                const ed = empTxSnap.data() || {};
+                const curBal = (ed.leaveBalance && ed.leaveBalance[eff.balanceKey] !== undefined && !isNaN(Number(ed.leaveBalance[eff.balanceKey])))
+                    ? Number(ed.leaveBalance[eff.balanceKey])
+                    : eff.defaultQuota;
+                tx.update(empSnap.ref, {
+                    [`leaveBalance.${eff.balanceKey}`]: Math.max(0, curBal - eff.daysTaken)
+                });
+            } else if (eff.type === 'LEAVE_REFUND' && empTxSnap && empTxSnap.exists) {
+                const ed = empTxSnap.data() || {};
+                const curBal = (ed.leaveBalance && ed.leaveBalance[eff.balanceKey] !== undefined && !isNaN(Number(ed.leaveBalance[eff.balanceKey])))
+                    ? Number(ed.leaveBalance[eff.balanceKey])
+                    : 0;
+                tx.update(empSnap.ref, {
+                    [`leaveBalance.${eff.balanceKey}`]: curBal + eff.daysTaken
+                });
+            } else if (eff.type === 'UPDATE_EMP' && empTxSnap && empTxSnap.exists) {
+                tx.update(empSnap.ref, eff.updates);
+            } else if (eff.type === 'UPDATE_SUB' && subSnap && subSnap.exists) {
+                tx.update(subSnap.ref, eff.updates);
+            }
+        }
 
-    // In-App Notification to next level approvers (if escalated)
-    if (nextLevelRoleId) {
-        const nextNotifRef = db.collection('notifications').doc();
-        batch.set(nextNotifRef, {
-            targetUserId: `ROLE:${nextLevelRoleId}`,
-            message: `Pending ${modId.replace('_', ' ')} Approval for ${reqData.employeeName || reqData.employeeId} (Level ${newLevel})`,
-            type: 'info',
-            link: adminNotifLinks[collectionName] || 'ADMIN_DASHBOARD',
+        tx.update(reqRef, {
+            ...reqUpdates,
+            approvalHistory: [...(freshData.approvalHistory || []), historyEntry]
+        });
+
+        tx.set(auditRef, {
+            action: normalizedAction === 'APPROVE' ? 'APPROVAL' : (normalizedAction === 'REJECT' ? 'REJECTION' : 'STATUS_CHANGE'),
+            actionType: normalizedAction === 'APPROVE' ? 'APPROVAL' : (normalizedAction === 'REJECT' ? 'REJECTION' : 'STATUS_CHANGE'),
+            category: modId,
+            module: modId,
+            targetModule: modId,
+            targetId: requestId,
+            actorId: uid,
+            actorEmail: authz.email || token.email || 'Admin',
+            actorName: callerName,
+            details: `${normalizedAction} on ${modId} request for ${reqData.employeeName || reqData.employeeId} (${requestId}) - Status: ${newStatus}, Level: ${newLevel}`,
+            timestamp: admin.firestore.FieldValue.serverTimestamp()
+        });
+
+        let empMsg = `Your ${modId.replace('_', ' ')} request status is now ${newStatus}.`;
+        if (normalizedAction === 'APPROVE') {
+            empMsg = newStatus === 'Approved'
+                ? `Your ${reqData.leaveType || modId.replace('_', ' ')} request has been fully approved.`
+                : `Your ${reqData.leaveType || modId.replace('_', ' ')} request was approved at Level ${currentLevel} (now Level ${newLevel}).`;
+        } else if (normalizedAction === 'REJECT') {
+            empMsg = `Your ${reqData.leaveType || modId.replace('_', ' ')} request was rejected.`;
+        } else if (normalizedAction === 'REVERT') {
+            empMsg = `Your ${reqData.leaveType || modId.replace('_', ' ')} request was reverted to Level ${newLevel}.`;
+        }
+
+        const notifLinks = { 'leave_requests': 'EMPLOYEE_LEAVE_REQUESTS', 'account_updates': 'EMPLOYEE_ACCOUNT_UPDATES', 'resignations': 'EMPLOYEE_RESIGNATION' };
+        const adminNotifLinks = { 'leave_requests': 'ADMIN_PORTAL_LEAVE_MANAGEMENT', 'account_updates': 'ADMIN_PORTAL_ACCOUNT_UPDATE_MANAGEMENT', 'resignations': 'ADMIN_PORTAL_RESIGNATION_MANAGEMENT' };
+
+        tx.set(notifRef, {
+            targetUserId: reqData.employeeId,
+            message: empMsg,
+            type: newStatus === 'Approved' ? 'success' : (newStatus === 'Rejected' ? 'error' : 'info'),
+            link: notifLinks[collectionName] || 'EMPLOYEE_DASHBOARD',
             read: false,
             createdAt: admin.firestore.FieldValue.serverTimestamp(),
             timestamp: new Date().toISOString()
         });
-    }
 
-    await batch.commit();
+        if (nextNotifRef && nextLevelRoleId) {
+            tx.set(nextNotifRef, {
+                targetUserId: `ROLE:${nextLevelRoleId}`,
+                message: `Pending ${modId.replace('_', ' ')} Approval for ${reqData.employeeName || reqData.employeeId} (Level ${newLevel})`,
+                type: 'info',
+                link: adminNotifLinks[collectionName] || 'ADMIN_DASHBOARD',
+                read: false,
+                createdAt: admin.firestore.FieldValue.serverTimestamp(),
+                timestamp: new Date().toISOString()
+            });
+        }
+    });
+
+    for (const authTask of authToggleTasks) {
+        try {
+            await admin.auth().updateUser(authTask.uid, { disabled: authTask.disabled });
+        } catch (authErr) {
+            console.warn(`[processRequestReviewServer] Could not update Auth user ${authTask.uid}:`, authErr.message);
+        }
+    }
 
     console.log(`[processRequestReviewServer] Successfully processed ${modId}/${requestId}: ${normalizedAction} -> Status: ${newStatus}, Level: ${newLevel}`);
 
@@ -5708,29 +6490,15 @@ exports.approveOnboardingServer = secureOnCall(async (request) => {
     const db = admin.firestore();
     const uid = request.auth.uid;
     const token = request.auth.token || {};
-    if (token.isDisabled === true) {
-        throw new functions.https.HttpsError('permission-denied', 'Account is disabled.');
-    }
-    const isSuperAdmin = token.isSuperAdmin === true || token.roleId === 'super-admin' || token.roleId === 'role-super-admin';
-    const permissions = Array.isArray(token.permissions) ? token.permissions : [];
+    const authz = await resolveStaffAuthz(db, uid, token, { includeSupervisorSites: true });
+    await assertPortalWritable(db, authz.isSuperAdmin);
 
-    // Verify permission: SUBMISSIONS_APPROVE or SuperAdmin
+    const isSuperAdmin = authz.isSuperAdmin;
+    const permissions = authz.permissions;
+
+    // Verify permission: SUBMISSIONS_APPROVE or SuperAdmin (UDF-AUD-10)
     if (!isSuperAdmin && !permissions.includes('SUBMISSIONS_APPROVE')) {
-        const saSnap = await db.collection('staff_accounts').doc(uid).get();
-        if (saSnap.exists && (saSnap.data().isDisabled === true || saSnap.data().isActive === false)) {
-            throw new functions.https.HttpsError('permission-denied', 'Account is disabled or inactive.');
-        }
-        const roleId = saSnap.exists ? saSnap.data().roleId : null;
-        let allowed = roleId === 'role-super-admin' || roleId === 'super-admin';
-        if (!allowed && roleId) {
-            const roleSnap = await db.collection('roles').doc(roleId).get();
-            if (roleSnap.exists && Array.isArray(roleSnap.data().permissions)) {
-                allowed = roleSnap.data().permissions.includes('SUBMISSIONS_APPROVE');
-            }
-        }
-        if (!allowed) {
-            throw new functions.https.HttpsError('permission-denied', 'Missing permission SUBMISSIONS_APPROVE.');
-        }
+        throw new functions.https.HttpsError('permission-denied', 'Missing permission SUBMISSIONS_APPROVE.');
     }
 
     const cleanEmpId = assignedEmployeeId.trim().toUpperCase();
@@ -5756,32 +6524,84 @@ exports.approveOnboardingServer = secureOnCall(async (request) => {
     }
     const subData = subSnap.data();
 
-    // 2.5 Live gatekeeper check against duplicate active employees
-    if (subData.duplicateCheck && subData.duplicateCheck.isDuplicate) {
-        if (subData.duplicateCheck.matchType === 'EXISTING_ACTIVE_EMPLOYEE') {
-            throw new functions.https.HttpsError('failed-precondition', `Cannot Approve: Active employee "${subData.duplicateCheck.matchedName}" (${subData.duplicateCheck.matchedId}) already exists with the same ${subData.duplicateCheck.matchedField} (${subData.duplicateCheck.matchedValue}). Duplicate employment under multiple IDs is not permitted.`);
+    // 2.5 Live server-side gatekeeper check against duplicate active employees and unresolved duplicate submissions (UDF-AUD-319)
+    const rawForm = subData.formData || subData.profileData || subData.data || {};
+    const isRepeatedPlaceholder = (val) => /^(\d)\1{6,}$/.test(val);
+    const liveAadhaar = String(subData.aadhaarNumber || subData.aadhaar || rawForm['18855ee9-0d66-41d6-988b-128b776a8c5b'] || '').replace(/\D/g, '');
+    const livePan = String(subData.panNumber || subData.pan || rawForm['da8edb18-4bed-41ca-8233-2280b97dac8d'] || '').toUpperCase().trim();
+    const livePhone = String(subData.phoneNumber || subData.phone || subData.contactNumber || rawForm['eb3617dc-9f1d-475d-a2db-005b6bc2500c'] || '').replace(/\D/g, '').slice(-10);
+    const liveUan = String(subData.uanNumber || subData.uan || rawForm['f6665f3e-98f4-4d92-8b53-adcaa1993bbe'] || '').replace(/\D/g, '');
+
+    const liveDupChecks = [
+        { field: 'Aadhaar Card', value: (liveAadhaar.length === 12 && !isRepeatedPlaceholder(liveAadhaar)) ? liveAadhaar : '', empFields: ['aadhaar', 'aadhaarNumber'], subFields: ['aadhaar', 'aadhaarNumber'] },
+        { field: 'PAN Card', value: /^[A-Z]{5}[0-9]{4}[A-Z]$/.test(livePan) ? livePan : '', empFields: ['pan', 'panNumber'], subFields: ['pan', 'panNumber'] },
+        { field: 'Contact Number', value: (livePhone.length === 10 && !isRepeatedPlaceholder(livePhone)) ? livePhone : '', empFields: ['phone', 'phoneNumber', 'contactNumber'], subFields: ['phone', 'phoneNumber', 'contactNumber'] },
+        { field: 'UAN Number', value: (liveUan.length === 12 && !isRepeatedPlaceholder(liveUan)) ? liveUan : '', empFields: ['uan', 'uanNumber'], subFields: ['uan', 'uanNumber'] }
+    ].filter(c => Boolean(c.value));
+
+    for (const chk of liveDupChecks) {
+        for (const ef of chk.empFields) {
+            const qSnap = await db.collection('employees').where(ef, '==', chk.value).limit(3).get();
+            for (const d of qSnap.docs) {
+                const ed = d.data() || {};
+                if (ed.deletedAt || ed.isDeleted) continue;
+                if (d.id === submissionId || ed.submissionId === submissionId) continue;
+                const isRelieved = ed.isRelieved === true || ed.isActive === false;
+                if (!isRelieved) {
+                    throw new functions.https.HttpsError('failed-precondition', `Cannot Approve: Active employee "${ed.applicantName || 'Employee'}" (${ed.employeeId || d.id}) already exists with the same ${chk.field} (${chk.value}). Duplicate employment under multiple IDs is not permitted.`);
+                }
+            }
         }
-        if (subData.duplicateCheck.matchType === 'DUPLICATE_SUBMISSION') {
-            throw new functions.https.HttpsError('failed-precondition', `Cannot Approve: Duplicate submission detected (${subData.duplicateCheck.submissionId}).`);
+        for (const sf of chk.subFields) {
+            const qSnap = await db.collection('onboarding_submissions').where(sf, '==', chk.value).limit(5).get();
+            for (const d of qSnap.docs) {
+                if (d.id === submissionId) continue;
+                const sd = d.data() || {};
+                if (sd.deletedAt || sd.isDeleted || sd.status === 'Rejected' || sd.status === 'Archived' || sd.status === 'Deleted') continue;
+                if (sd.status === 'Approved' && (sd.isRelieved === true || sd.isActive === false)) continue;
+                throw new functions.https.HttpsError('failed-precondition', `Cannot Approve: Duplicate submission detected (${d.id}) matching ${chk.field} (${chk.value}) with status "${sd.status || 'Pending'}".`);
+            }
         }
     }
 
-    // 3. Site authorization check
+    const storedDupMatches = [
+        ...(Array.isArray(subData.duplicateCheck?.matches) ? subData.duplicateCheck.matches : []),
+        ...(subData.duplicateCheck?.matchType ? [subData.duplicateCheck] : [])
+    ];
+    if (subData.duplicateCheck?.isDuplicate) {
+        const activeEmpDup = storedDupMatches.find(m => m && m.matchType === 'EXISTING_ACTIVE_EMPLOYEE');
+        if (activeEmpDup) {
+            throw new functions.https.HttpsError('failed-precondition', `Cannot Approve: Active employee "${activeEmpDup.matchedName || 'Employee'}" (${activeEmpDup.matchedId || 'Unknown'}) already exists with the same ${activeEmpDup.matchedField || 'identifier'} (${activeEmpDup.matchedValue || ''}). Duplicate employment under multiple IDs is not permitted.`);
+        }
+        const subDup = storedDupMatches.find(m => m && m.matchType === 'DUPLICATE_SUBMISSION');
+        if (subDup) {
+            let stillBlocking = true;
+            if (subDup.submissionId && subDup.submissionId !== submissionId) {
+                const dupSubSnap = await db.collection('onboarding_submissions').doc(String(subDup.submissionId)).get();
+                if (!dupSubSnap.exists) {
+                    stillBlocking = false;
+                } else {
+                    const dd = dupSubSnap.data() || {};
+                    if (dd.deletedAt || dd.isDeleted || dd.status === 'Rejected' || dd.status === 'Archived' || dd.status === 'Deleted') {
+                        stillBlocking = false;
+                    }
+                }
+            }
+            if (stillBlocking) {
+                throw new functions.https.HttpsError('failed-precondition', `Cannot Approve: Duplicate submission detected (${subDup.submissionId || 'Pending App'}).`);
+            }
+        }
+    }
+
+    // 3. Site authorization check using verified Firestore sitesManaged & permissions (UDF-AUD-10)
     const subSiteId = siteId || subData.siteId || (subData.formData && subData.formData.siteId) || '';
-    if (subSiteId && !isSuperAdmin) {
+    if (!isSuperAdmin) {
         const hasGlobalScope = permissions.includes('EMPLOYEES_VIEW_SCOPE_ALL') ||
             permissions.includes('SUBMISSIONS_VIEW_SCOPE_ALL') ||
             permissions.includes('MANAGE_SITES') ||
             permissions.includes('MANAGE_ALL_SITES');
-        const sitesManaged = Array.isArray(token.sitesManaged) ? token.sitesManaged : [];
-        if (!hasGlobalScope && !sitesManaged.includes(subSiteId)) {
-            const sitesSnap = await db.collection('settings').doc('sites').get();
-            const siteList = sitesSnap.exists ? (sitesSnap.data().sites || []) : [];
-            const targetSite = siteList.find(s => s && s.id === subSiteId);
-            const supIds = targetSite && Array.isArray(targetSite.supervisorIds) ? targetSite.supervisorIds : (targetSite ? [targetSite.supervisorId] : []);
-            if (!supIds.includes(uid)) {
-                throw new functions.https.HttpsError('permission-denied', `You do not have management authority for site "${subSiteId}".`);
-            }
+        if (!hasGlobalScope && (!subSiteId || !authz.sitesManaged.includes(subSiteId))) {
+            throw new functions.https.HttpsError('permission-denied', `You do not have management authority for site "${subSiteId || 'Unassigned'}".`);
         }
     }
 
@@ -5802,24 +6622,22 @@ exports.approveOnboardingServer = secureOnCall(async (request) => {
         initialAssignment.subUnitId = subData.formData.subUnitId;
     }
 
-    // Storage path migration in profile data
+    // Storage path migration across submissionId, linkedUid, and uid (UDF-AUD-190)
     const oldStoragePath = `onboarding/${submissionId}`;
     const newStoragePath = `employees/${submissionId}/joining`;
     const updatedProfileData = { ...(subData.formData || subData.data || {}) };
+    const candidateOnboardingPrefixes = Array.from(new Set(
+        [submissionId, subData.linkedUid, subData.uid]
+            .filter(id => id && typeof id === 'string')
+            .map(id => `onboarding/${id.trim()}`)
+    ));
 
     try {
         const bucket = admin.storage().bucket();
-        const [files] = await bucket.getFiles({ prefix: `${oldStoragePath}/` });
-        for (const file of files) {
-            const destPath = file.name.replace(oldStoragePath, newStoragePath);
-            await file.copy(destPath);
-            await file.delete().catch(() => {});
-        }
-        if (subData.linkedUid && subData.linkedUid !== submissionId) {
-            const oldUidPath = `onboarding/${subData.linkedUid}`;
-            const [uidFiles] = await bucket.getFiles({ prefix: `${oldUidPath}/` });
-            for (const file of uidFiles) {
-                const destPath = file.name.replace(oldUidPath, newStoragePath);
+        for (const srcPref of candidateOnboardingPrefixes) {
+            const [files] = await bucket.getFiles({ prefix: `${srcPref}/` });
+            for (const file of files) {
+                const destPath = file.name.replace(srcPref, newStoragePath);
                 await file.copy(destPath);
                 await file.delete().catch(() => {});
             }
@@ -5828,11 +6646,8 @@ exports.approveOnboardingServer = secureOnCall(async (request) => {
         console.warn(`[approveOnboardingServer] Storage move warning for ${submissionId}:`, storageErr.message);
     }
 
-    // Recursively rewrite any storage paths in profileData from onboarding/ to employees/{submissionId}/joining
-    const oldPrefixes = [oldStoragePath];
-    if (subData.linkedUid && subData.linkedUid !== submissionId) {
-        oldPrefixes.push(`onboarding/${subData.linkedUid}`);
-    }
+    // Recursively rewrite any storage paths in profileData from onboarding/* to employees/{submissionId}/joining
+    const oldPrefixes = candidateOnboardingPrefixes;
 
     function rewriteStoragePathsDeep(target) {
         if (!target) return target;
@@ -5950,8 +6765,8 @@ exports.approveOnboardingServer = secureOnCall(async (request) => {
     const historyEntry = {
         level: subData.currentLevel || 1,
         status: 'Approved',
-        actionBy: token.name || 'Admin',
-        actionByRole: token.roleId || 'Admin',
+        actionBy: authz.name || token.name || 'Admin',
+        actionByRole: authz.roleId || token.roleId || 'Admin',
         comments: comments || '',
         timestamp: new Date().toISOString()
     };
@@ -6050,34 +6865,19 @@ exports.relieveEmployeeServer = secureOnCall(async (request) => {
     const db = admin.firestore();
     const uid = request.auth.uid;
     const token = request.auth.token || {};
-    if (token.isDisabled === true) {
-        throw new functions.https.HttpsError('permission-denied', 'Account is disabled.');
-    }
-    const isSuperAdmin = token.isSuperAdmin === true || token.roleId === 'super-admin' || token.roleId === 'role-super-admin';
-    const permissions = Array.isArray(token.permissions) ? token.permissions : [];
+    const authz = await resolveStaffAuthz(db, uid, token, { includeSupervisorSites: true });
+    await assertPortalWritable(db, authz.isSuperAdmin);
+
+    const isSuperAdmin = authz.isSuperAdmin;
+    const permissions = authz.permissions;
 
     // Verify permission: EMPLOYEES_ACTION_RELIEVE, RESIGNATIONS_APPROVE, DELETE_EMPLOYEE, or SuperAdmin
-    const hasRelievePerm = permissions.includes('EMPLOYEES_ACTION_RELIEVE') ||
+    const hasRelievePerm = isSuperAdmin ||
+        permissions.includes('EMPLOYEES_ACTION_RELIEVE') ||
         permissions.includes('RESIGNATIONS_APPROVE') ||
         permissions.includes('DELETE_EMPLOYEE');
-    if (!isSuperAdmin && !hasRelievePerm) {
-        const saSnap = await db.collection('staff_accounts').doc(uid).get();
-        if (saSnap.exists && (saSnap.data().isDisabled === true || saSnap.data().isActive === false)) {
-            throw new functions.https.HttpsError('permission-denied', 'Account is disabled or inactive.');
-        }
-        const roleId = saSnap.exists ? saSnap.data().roleId : null;
-        let allowed = roleId === 'role-super-admin' || roleId === 'super-admin';
-        if (!allowed && roleId) {
-            const roleSnap = await db.collection('roles').doc(roleId).get();
-            if (roleSnap.exists && Array.isArray(roleSnap.data().permissions)) {
-                allowed = roleSnap.data().permissions.includes('EMPLOYEES_ACTION_RELIEVE') ||
-                    roleSnap.data().permissions.includes('RESIGNATIONS_APPROVE') ||
-                    roleSnap.data().permissions.includes('DELETE_EMPLOYEE');
-            }
-        }
-        if (!allowed) {
-            throw new functions.https.HttpsError('permission-denied', 'Missing permission to relieve employees.');
-        }
+    if (!hasRelievePerm) {
+        throw new functions.https.HttpsError('permission-denied', 'Missing permission to relieve employees.');
     }
 
     // Resolve employee document
@@ -6087,35 +6887,31 @@ exports.relieveEmployeeServer = secureOnCall(async (request) => {
     }
     const empData = empSnap.data();
 
-    // Site authority check
-    const siteId = empData.currentSiteId || '';
-    if (siteId && !isSuperAdmin) {
+    // Site authority check using Firestore-verified permissions & sitesManaged (UDF-AUD-10)
+    const siteId = empData.currentSiteId || empData.siteId || '';
+    if (!isSuperAdmin) {
         const hasGlobalScope = permissions.includes('EMPLOYEES_VIEW_SCOPE_ALL') ||
             permissions.includes('SUBMISSIONS_VIEW_SCOPE_ALL') ||
             permissions.includes('MANAGE_SITES') ||
             permissions.includes('MANAGE_ALL_SITES');
-        const sitesManaged = Array.isArray(token.sitesManaged) ? token.sitesManaged : [];
-        if (!hasGlobalScope && !sitesManaged.includes(siteId)) {
-            const sitesSnap = await db.collection('settings').doc('sites').get();
-            const siteList = sitesSnap.exists ? (sitesSnap.data().sites || []) : [];
-            const targetSite = siteList.find(s => s && s.id === siteId);
-            const supIds = targetSite && Array.isArray(targetSite.supervisorIds) ? targetSite.supervisorIds : (targetSite ? [targetSite.supervisorId] : []);
-            if (!supIds.includes(uid)) {
-                throw new functions.https.HttpsError('permission-denied', `You do not have management authority for site "${siteId}".`);
-            }
+        if (!hasGlobalScope && (!siteId || !authz.sitesManaged.includes(siteId))) {
+            throw new functions.https.HttpsError('permission-denied', `You do not have management authority for site "${siteId || 'Unassigned'}".`);
         }
     }
 
     const cleanReason = reason || 'Resignation';
     const cleanRemarks = remarks || '';
+    const lastSite = empData.currentSiteId || empData.siteId || empData.lastSiteId || null;
 
     const batch = db.batch();
 
-    // 1. Mark employee record relieved and clear active site assignments
+    // 1. Mark employee record relieved, preserve lastSiteId/previousSiteId before clearing active site assignments (UDF-AUD-467)
     batch.update(empSnap.ref, {
         isActive: false,
         status: 'Relieved',
         isRelieved: true,
+        lastSiteId: lastSite,
+        previousSiteId: lastSite,
         currentSiteId: null,
         assignedSiteIds: [],
         activeAssignments: [],
@@ -6132,6 +6928,8 @@ exports.relieveEmployeeServer = secureOnCall(async (request) => {
             isActive: false,
             status: 'Relieved',
             isRelieved: true,
+            lastSiteId: lastSite,
+            previousSiteId: lastSite,
             currentSiteId: null,
             assignedSiteIds: [],
             activeAssignments: [],
@@ -6215,42 +7013,16 @@ exports.rejoinEmployeeServer = secureOnCall(async (request) => {
     const db = admin.firestore();
     const uid = request.auth.uid;
     const token = request.auth.token || {};
-    if (token.isDisabled === true) {
-        throw new functions.https.HttpsError('permission-denied', 'Account is disabled.');
-    }
-    let isSuperAdmin = token.isSuperAdmin === true || token.roleId === 'super-admin' || token.roleId === 'role-super-admin';
-    const permissions = Array.isArray(token.permissions) ? token.permissions : [];
+    const authz = await resolveStaffAuthz(db, uid, token, { includeSupervisorSites: true });
+    await assertPortalWritable(db, authz.isSuperAdmin);
+
+    const isSuperAdmin = authz.isSuperAdmin;
+    const permissions = authz.permissions;
 
     // Verify permission: EMPLOYEES_ACTION_REJOIN, SUBMISSIONS_APPROVE or SuperAdmin (UDF-AUD-57)
-    let hasRejoinPerm = isSuperAdmin || 
-        permissions.includes('EMPLOYEES_ACTION_REJOIN') || 
+    const hasRejoinPerm = isSuperAdmin ||
+        permissions.includes('EMPLOYEES_ACTION_REJOIN') ||
         permissions.includes('SUBMISSIONS_APPROVE');
-
-    if (!hasRejoinPerm) {
-        // Fallback to staff account / role check in Firestore
-        const saSnap = await db.collection('staff_accounts').doc(uid).get();
-        if (saSnap.exists) {
-            const saData = saSnap.data();
-            if (saData.isDisabled === true || saData.isActive === false) {
-                throw new functions.https.HttpsError('permission-denied', 'Account is disabled or inactive.');
-            }
-            if (saData.roleId === 'role-super-admin' || saData.roleId === 'super-admin') {
-                isSuperAdmin = true;
-                hasRejoinPerm = true;
-            } else if (saData.roleId) {
-                const roleSnap = await db.collection('roles').doc(saData.roleId).get();
-                if (roleSnap.exists) {
-                    const rData = roleSnap.data();
-                    const rPerms = Array.isArray(rData.permissions) ? rData.permissions : [];
-                    hasRejoinPerm = rPerms.includes('EMPLOYEES_ACTION_REJOIN') || rPerms.includes('SUBMISSIONS_APPROVE');
-                }
-            }
-            if (saData.permissionOverrides && typeof saData.permissionOverrides === 'object') {
-                if (saData.permissionOverrides['EMPLOYEES_ACTION_REJOIN'] === true) hasRejoinPerm = true;
-                if (saData.permissionOverrides['EMPLOYEES_ACTION_REJOIN'] === false) hasRejoinPerm = false;
-            }
-        }
-    }
 
     if (!hasRejoinPerm) {
         throw new functions.https.HttpsError('permission-denied', 'Missing permission to rejoin employees.');
@@ -6263,19 +7035,22 @@ exports.rejoinEmployeeServer = secureOnCall(async (request) => {
     }
     const origData = origEmpSnap.data();
 
-    const resolvedSiteId = siteId || origData.currentSiteId || 'Unassigned';
-    const origSiteId = origData.currentSiteId || origData.siteId || '';
-    if (!isSuperAdmin && resolvedSiteId && resolvedSiteId !== 'Unassigned') {
+    const origSiteId = origData.lastSiteId || origData.previousSiteId || origData.currentSiteId || origData.siteId || '';
+    const resolvedSiteId = siteId || origSiteId || 'Unassigned';
+
+    // Multi-tenant source & destination site check (NOT bypassable via siteId='Unassigned' — UDF-AUD-437 / UDF-AUD-467)
+    if (!isSuperAdmin) {
         const hasGlobalScope = permissions.includes('EMPLOYEES_VIEW_SCOPE_ALL') ||
             permissions.includes('SUBMISSIONS_VIEW_SCOPE_ALL') ||
             permissions.includes('MANAGE_SITES') ||
             permissions.includes('MANAGE_ALL_SITES');
-        const sitesManaged = Array.isArray(token.sitesManaged) ? token.sitesManaged : [];
-        if (!hasGlobalScope && !sitesManaged.includes(resolvedSiteId)) {
-            throw new functions.https.HttpsError('permission-denied', `You do not have management authority for site "${resolvedSiteId}".`);
-        }
-        if (!hasGlobalScope && origSiteId && origSiteId !== 'Unassigned' && !sitesManaged.includes(origSiteId)) {
-            throw new functions.https.HttpsError('permission-denied', `You do not have management authority for the employee's original site "${origSiteId}".`);
+        if (!hasGlobalScope) {
+            if (origSiteId && origSiteId !== 'Unassigned' && !authz.sitesManaged.includes(origSiteId)) {
+                throw new functions.https.HttpsError('permission-denied', `You do not have management authority for the employee's original site "${origSiteId}".`);
+            }
+            if (!resolvedSiteId || resolvedSiteId === 'Unassigned' || !authz.sitesManaged.includes(resolvedSiteId)) {
+                throw new functions.https.HttpsError('permission-denied', `You do not have management authority for destination site "${resolvedSiteId}".`);
+            }
         }
     }
     const resolvedSiteName = siteName || origData.siteName || 'N/A';
@@ -6315,9 +7090,62 @@ exports.rejoinEmployeeServer = secureOnCall(async (request) => {
         const profileStatus = hasJoiningDocs ? 'approved' : 'waiting_for_employee';
         const needsCompletion = !hasJoiningDocs;
 
+        // Copy Storage joining documents when carrying over Joining Documents & rewrite Storage paths (UDF-AUD-36)
+        const oldStorageIds = Array.from(new Set([origEmpSnap.id, origData.employeeId, origData.portalId].filter(Boolean)));
+        const oldJoiningPrefixes = oldStorageIds.map(id => `employees/${id}/joining`);
+        const newJoiningPrefix = `employees/${cleanNewId}/joining`;
+
+        if (hasJoiningDocs) {
+            try {
+                const bucket = admin.storage().bucket();
+                for (const oldPref of oldJoiningPrefixes) {
+                    const [files] = await bucket.getFiles({ prefix: `${oldPref}/` });
+                    for (const file of files) {
+                        const destPath = file.name.replace(oldPref, newJoiningPrefix);
+                        await file.copy(destPath).catch(() => {});
+                    }
+                }
+            } catch (copyErr) {
+                console.warn(`[rejoinEmployeeServer] Storage copy warning for ${cleanNewId}:`, copyErr.message);
+            }
+        }
+
+        function rewriteRejoinStorageDeep(val) {
+            if (!val) return val;
+            if (typeof val === 'string') {
+                for (const oldPref of oldJoiningPrefixes) {
+                    if (val.startsWith(oldPref)) return val.replace(oldPref, newJoiningPrefix);
+                }
+                return val;
+            }
+            if (Array.isArray(val)) return val.map(item => rewriteRejoinStorageDeep(item));
+            if (typeof val === 'object') {
+                const out = {};
+                for (const [k, v] of Object.entries(val)) {
+                    out[k] = rewriteRejoinStorageDeep(v);
+                }
+                return out;
+            }
+            return val;
+        }
+
+        const transferredLinkedUid = origData.linkedUid || null;
+        const transferredGoogleUid = origData.googleUid || origData.linkedUid || null;
+        const transferredGoogleEmail = origData.linkedGoogleEmail || '';
+
+        const clonedProfileData = hasJoiningDocs
+            ? rewriteRejoinStorageDeep(origData.profileData || origData.data || origData.formData || {})
+            : {};
+
         const newEmployeeData = {
             ...origData,
-            uid: '',
+            uid: transferredLinkedUid || origData.uid || '',
+            linkedUid: transferredLinkedUid,
+            googleUid: transferredGoogleUid,
+            linkedGoogleEmail: transferredGoogleEmail,
+            profileData: clonedProfileData,
+            data: clonedProfileData,
+            formData: clonedProfileData,
             employeeId: cleanNewId,
             portalId: cleanNewId,
             isActive: true,
@@ -6326,6 +7154,7 @@ exports.rejoinEmployeeServer = secureOnCall(async (request) => {
             joiningDate: rejoinDate,
             originalJoiningDate: rejoinDate,
             currentSiteId: resolvedSiteId,
+            siteId: resolvedSiteId,
             siteName: resolvedSiteName,
             subUnitId: subUnitId || null,
             subUnitName: subUnitName || null,
@@ -6352,26 +7181,45 @@ exports.rejoinEmployeeServer = secureOnCall(async (request) => {
         delete newEmployeeData.relievingReason;
         delete newEmployeeData.relievingRemarks;
         delete newEmployeeData.relievedAt;
+        delete newEmployeeData.lastSiteId;
+        delete newEmployeeData.previousSiteId;
+        delete newEmployeeData.rehiredAs;
 
         const batch = db.batch();
 
-        // 1. Create new employee record
+        // 1. Create new employee record and new onboarding_submissions/{cleanNewId} (UDF-AUD-36)
         batch.set(newEmpRef, newEmployeeData);
+        batch.set(db.collection('onboarding_submissions').doc(cleanNewId), {
+            ...newEmployeeData,
+            id: cleanNewId,
+            status: 'Approved',
+            submissionDate: rejoinDate,
+            approvedAt: new Date().toISOString(),
+            approvedBy: authz.name || 'Admin'
+        });
 
-        // 2. Link rehiredAs on original record
+        // 2. Link rehiredAs & clear stale auth/identity pointers on original relieved record so logins never match old relieved doc (UDF-AUD-36)
         batch.update(origEmpSnap.ref, {
             rehiredAs: cleanNewId,
+            uid: '',
+            linkedUid: admin.firestore.FieldValue.delete(),
+            googleUid: admin.firestore.FieldValue.delete(),
+            linkedGoogleEmail: '',
             lastUpdated: new Date().toISOString()
         });
 
-        // 3. Append to audit_logs
+        // 3. Append to audit_logs (UDF-AUD-176 complete schema)
         const auditRef = db.collection('audit_logs').doc();
         batch.set(auditRef, {
             action: 'STATUS_CHANGE',
+            actionType: 'STATUS_CHANGE',
+            category: 'EMPLOYEES',
             module: 'EMPLOYEES',
+            targetModule: 'EMPLOYEES',
             targetId: cleanNewId,
             actorId: uid,
-            actorName: token.name || 'Admin',
+            actorEmail: authz.email || token.email || 'Admin',
+            actorName: authz.name || 'Admin',
             details: `Rejoined employee ${applicantName} as ${cleanNewId} (previous ID: ${origData.employeeId || origEmpSnap.id}) at ${resolvedSiteName} on ${rejoinDate}`,
             timestamp: admin.firestore.FieldValue.serverTimestamp()
         });
@@ -6388,17 +7236,15 @@ exports.rejoinEmployeeServer = secureOnCall(async (request) => {
             timestamp: new Date().toISOString()
         });
 
-        // 5. Sync to submission doc if exists
+        // 5. Clear identity links on original submission doc while leaving its historical employeeId intact (UDF-AUD-36)
         const subSnap = await resolveSubmissionDocAdmin(db, origData.employeeId, origEmpSnap.id);
         if (subSnap && subSnap.exists) {
             batch.update(subSnap.ref, {
-                employeeId: cleanNewId,
-                isActive: true,
-                status: 'Approved',
-                isRelieved: false,
-                relievingDate: admin.firestore.FieldValue.delete(),
-                relievingReason: admin.firestore.FieldValue.delete(),
-                relievingRemarks: admin.firestore.FieldValue.delete(),
+                rehiredAs: cleanNewId,
+                uid: '',
+                linkedUid: admin.firestore.FieldValue.delete(),
+                googleUid: admin.firestore.FieldValue.delete(),
+                linkedGoogleEmail: '',
                 lastUpdated: new Date().toISOString()
             });
         }
@@ -6499,14 +7345,18 @@ exports.rejoinEmployeeServer = secureOnCall(async (request) => {
         }
     }
 
-    // 4. Audit log
+    // 4. Audit log (UDF-AUD-176)
     const auditRef = db.collection('audit_logs').doc();
     batch.set(auditRef, {
         action: 'STATUS_CHANGE',
+        actionType: 'STATUS_CHANGE',
+        category: 'EMPLOYEES',
         module: 'EMPLOYEES',
+        targetModule: 'EMPLOYEES',
         targetId: origData.employeeId || origEmpSnap.id,
         actorId: uid,
-        actorName: token.name || 'Admin',
+        actorEmail: authz.email || token.email || 'Admin',
+        actorName: authz.name || 'Admin',
         details: `Rejoined employee ${applicantName} (${origData.employeeId || origEmpSnap.id}) at ${resolvedSiteName} on ${rejoinDate}`,
         timestamp: admin.firestore.FieldValue.serverTimestamp()
     });
@@ -6550,40 +7400,17 @@ exports.logClientAuditEvent = secureOnCall(async (request) => {
 
     const uid = request.auth.uid;
     const token = request.auth.token || {};
+    const db = admin.firestore();
 
-    if (token.isDisabled === true) {
-        throw new functions.https.HttpsError('permission-denied', 'Account is disabled.');
-    }
+    // SEC-12 / UDF-AUD-10: Live Firestore authorization & role validation (excludes guards/BGV vendors/viewers/disabled)
+    const authz = await resolveStaffAuthz(db, uid, token);
+    const actorName = authz.name || 'Staff';
+    const actorRole = authz.roleId || (authz.isSuperAdmin ? 'SuperAdmin' : 'Staff');
 
-    // SEC-12: Only verified staff and admins can write to corporate audit logs (excluding guards and BGV vendors)
-    let isStaffOrAdmin = token.isAdmin || token.isSuperAdmin || (token.roleId && token.roleId !== 'none' && token.roleId !== 'role-security-guard' && token.roleId !== 'role-bgv-vendor');
-
-    if (!isStaffOrAdmin) {
-        const staffSnap = await admin.firestore().collection('staff_accounts').doc(uid).get();
-        if (staffSnap.exists) {
-            const sData = staffSnap.data();
-            if (sData.isDisabled === true || sData.isActive === false) {
-                throw new functions.https.HttpsError('permission-denied', 'Account is disabled.');
-            }
-            if (sData.roleId && sData.roleId !== 'role-security-guard' && sData.roleId !== 'role-bgv-vendor') {
-                isStaffOrAdmin = true;
-            }
-        }
-    }
-
-    if (!isStaffOrAdmin) {
-        throw new functions.https.HttpsError('permission-denied', 'Only staff and administrators can record audit log events.');
-    }
-
-    const actorName = token.name || token.email || 'Staff';
-    const actorRole = token.roleId || (token.isSuperAdmin ? 'SuperAdmin' : 'Staff');
-
-    // Extract client IP and user agent
     const rawReq = request.rawRequest || {};
-    const ip = rawReq.ip || (rawReq.headers && rawReq.headers['x-forwarded-for']) || 'unknown';
+    const ip = resolveClientIp(request);
     const userAgent = (rawReq.headers && rawReq.headers['user-agent']) || 'unknown';
 
-    const db = admin.firestore();
     const docRef = db.collection('audit_logs').doc();
 
     const sanitizedDetails = String(details).slice(0, 2000);
@@ -6596,8 +7423,9 @@ exports.logClientAuditEvent = secureOnCall(async (request) => {
         targetId: targetId ? String(targetId) : null,
         actorId: uid,
         actorName,
+        actorEmail: authz.email || token.email || 'Staff',
         actorRole,
-        clientIp: String(ip).split(',')[0].trim(),
+        clientIp: ip,
         userAgent: String(userAgent).substring(0, 200),
         timestamp: admin.firestore.FieldValue.serverTimestamp()
     };
@@ -6611,8 +7439,14 @@ exports.completeTrainingQuizServer = secureOnCall(async (request) => {
     if (!request.auth) {
         throw new functions.https.HttpsError('unauthenticated', 'Must be authenticated to submit quiz answers.');
     }
+    const token = request.auth.token || {};
+    if (token.isDisabled === true || token.firebase?.sign_in_provider === 'anonymous' || token.provider_id === 'anonymous') {
+        throw new functions.https.HttpsError('permission-denied', 'Account is disabled or unverified.');
+    }
 
     const uid = request.auth.uid;
+    const isSuperAdmin = token.isSuperAdmin === true || SUPER_ADMIN_ROLE_IDS.has(token.roleId);
+    await assertPortalWritable(admin.firestore(), isSuperAdmin);
     const { questionId, selectedAnswer, quizDate } = request.data || {};
 
     if (!selectedAnswer) {
@@ -6723,9 +7557,7 @@ exports.completeTrainingQuizServer = secureOnCall(async (request) => {
         if (targetDocId !== uid) {
             const uidEngSnap = await tx.get(db.collection('user_engagement').doc(uid));
             if (uidEngSnap.exists) {
-                if (!engSnap.exists) {
-                    migratedPoints = Number(uidEngSnap.data().points || 0);
-                }
+                migratedPoints = Number(uidEngSnap.data().points || 0);
                 tx.delete(uidEngSnap.ref);
             }
         }
@@ -6906,23 +7738,36 @@ async function uploadFileViaAppsScriptServer(storagePath, targetName, uniqueId, 
  */
 async function syncRecordToDriveAndSheetsCore(recordId, explicitType) {
     const db = admin.firestore();
-    let targetDocRef = db.collection('employees').doc(recordId);
-    let targetSnap = await targetDocRef.get();
-    let isEmployee = true;
+    let targetSnap = null;
+    let isEmployee = false;
 
-    if (!targetSnap.exists || explicitType === 'submission') {
-        targetDocRef = db.collection('onboarding_submissions').doc(recordId);
-        targetSnap = await targetDocRef.get();
-        isEmployee = false;
-        if (!targetSnap.exists) {
+    if (explicitType !== 'submission') {
+        targetSnap = await resolveEmployeeDocAdmin(db, recordId);
+        if (targetSnap && targetSnap.exists) {
+            isEmployee = true;
+        }
+    }
+
+    if (!targetSnap || !targetSnap.exists || explicitType === 'submission') {
+        const subSnap = await resolveSubmissionDocAdmin(db, recordId, recordId);
+        if (subSnap && subSnap.exists) {
+            targetSnap = subSnap;
+            isEmployee = false;
+        } else if (!targetSnap || !targetSnap.exists) {
             throw new Error(`Record ${recordId} not found in Employees or Submissions.`);
         }
     }
 
+    const targetDocRef = targetSnap.ref;
     const recordData = targetSnap.data() || {};
     if (recordData.driveBackupStatus === 'in_progress') {
-        console.log(`[CLOUD-7] Drive backup already in progress for ${recordId}, skipping duplicate invocation.`);
-        return { success: true, status: 'already_in_progress' };
+        const startedMs = recordData.driveBackupStartedAt ? Date.parse(recordData.driveBackupStartedAt) : 0;
+        const STALE_IN_PROGRESS_MS = 10 * 60 * 1000; // 10 minutes TTL (UDF-AUD-85)
+        if (startedMs && (Date.now() - startedMs) < STALE_IN_PROGRESS_MS) {
+            console.log(`[CLOUD-7] Drive backup already in progress for ${recordId}, skipping duplicate invocation.`);
+            return { success: true, status: 'already_in_progress' };
+        }
+        console.warn(`[CLOUD-7] Stale driveBackupStatus='in_progress' exceeded 10m TTL for ${recordId}, reclaiming lock.`);
     }
 
     // Mark in progress atomically to block concurrent duplicate executions
@@ -7235,7 +8080,7 @@ async function appendSubmissionToSheetsServer(recordData, formData, driveFolderU
 
             await sheets.spreadsheets.values.append({
                 spreadsheetId,
-                range: 'Sheet1!A:Z',
+                range: 'Sheet1!A:AU',
                 valueInputOption: 'RAW', // UDF-AUD-85: Use RAW to eliminate formula injection
                 requestBody: {
                     values: [row]
@@ -7293,29 +8138,12 @@ exports.syncEmployeeToGoogleDriveServer = secureOnCall({ timeoutSeconds: 300, me
         throw new functions.https.HttpsError('unauthenticated', 'Must be authenticated to sync Drive files.');
     }
 
-    // SEC-13: Only SuperAdmin can trigger heavy Google Drive sync
-    const callerClaims = request.auth.token || {};
-    if (callerClaims.isDisabled === true) {
-        throw new functions.https.HttpsError('permission-denied', 'Account is disabled.');
-    }
-    let isSuperAdmin = callerClaims.isSuperAdmin === true || callerClaims.roleId === 'role-super-admin' || callerClaims.roleId === 'super-admin';
-    if (!isSuperAdmin) {
-        const db = admin.firestore();
-        const [uSnap, sSnap] = await Promise.all([
-            db.collection('users').doc(request.auth.uid).get(),
-            db.collection('staff_accounts').doc(request.auth.uid).get()
-        ]);
-        const prof = (sSnap.exists ? sSnap.data() : (uSnap.exists ? uSnap.data() : null)) || {};
-        if (prof.isDisabled === true || prof.isActive === false) {
-            throw new functions.https.HttpsError('permission-denied', 'Account is disabled or inactive.');
-        }
-        if (prof.roleId === 'role-super-admin' || prof.roleId === 'super-admin' || prof.type === 'Admin' || (Array.isArray(prof.roles) && prof.roles.includes('super-admin'))) {
-            isSuperAdmin = true;
-        }
-    }
-
-    if (!isSuperAdmin) {
-        throw new functions.https.HttpsError('permission-denied', 'Only SuperAdmin can trigger Google Drive file synchronization.');
+    // SEC-13 / UDF-AUD-231: Permission-gated via SYSTEM_SYNC_DRIVE_SHEETS (site-scoped for non-SuperAdmins)
+    const db = admin.firestore();
+    const authz = await resolveStaffAuthz(db, request.auth.uid, request.auth.token || {}, { includeSupervisorSites: true });
+    await assertPortalWritable(db, authz.isSuperAdmin);
+    if (!authz.isSuperAdmin && !authz.permissions.includes('SYSTEM_SYNC_DRIVE_SHEETS')) {
+        throw new functions.https.HttpsError('permission-denied', 'Missing permission SYSTEM_SYNC_DRIVE_SHEETS to trigger Google Drive file synchronization.');
     }
 
     const { recordId, targetType } = request.data || {};
@@ -7324,9 +8152,29 @@ exports.syncEmployeeToGoogleDriveServer = secureOnCall({ timeoutSeconds: 300, me
     }
 
     try {
+        if (!authz.isSuperAdmin) {
+            let scopedSnap = null;
+            if (targetType !== 'submission') {
+                scopedSnap = await resolveEmployeeDocAdmin(db, recordId);
+            }
+            if (!scopedSnap || !scopedSnap.exists || targetType === 'submission') {
+                const subSnap = await resolveSubmissionDocAdmin(db, recordId, recordId);
+                if (subSnap && subSnap.exists) scopedSnap = subSnap;
+            }
+            if (!scopedSnap || !scopedSnap.exists) {
+                throw new functions.https.HttpsError('not-found', `Record ${recordId} not found.`);
+            }
+            assertStaffHasSiteAccess(
+                authz,
+                collectRecordSiteIds(scopedSnap.data()),
+                ['EMPLOYEES_VIEW_SCOPE_ALL', 'SUBMISSIONS_VIEW_SCOPE_ALL', 'MANAGE_ALL_SITES'],
+                'You do not have site management authority to sync Google Drive files for this record.'
+            );
+        }
         return await syncRecordToDriveAndSheetsCore(recordId, targetType);
     } catch (err) {
         console.error(`[syncEmployeeToGoogleDriveServer] Error syncing ${recordId}:`, err);
+        if (err instanceof functions.https.HttpsError) throw err;
         throw new functions.https.HttpsError('internal', err.message || 'Drive sync failed');
     }
 });
@@ -7337,29 +8185,12 @@ exports.syncSubmissionToSheetsServer = secureOnCall({ timeoutSeconds: 120 }, asy
         throw new functions.https.HttpsError('unauthenticated', 'Must be authenticated to sync submission.');
     }
 
-    // SEC-13: Only SuperAdmin can trigger Google Sheets sync
-    const callerClaims = request.auth.token || {};
-    if (callerClaims.isDisabled === true) {
-        throw new functions.https.HttpsError('permission-denied', 'Account is disabled.');
-    }
-    let isSuperAdmin = callerClaims.isSuperAdmin === true || callerClaims.roleId === 'role-super-admin' || callerClaims.roleId === 'super-admin';
-    if (!isSuperAdmin) {
-        const db = admin.firestore();
-        const [uSnap, sSnap] = await Promise.all([
-            db.collection('users').doc(request.auth.uid).get(),
-            db.collection('staff_accounts').doc(request.auth.uid).get()
-        ]);
-        const prof = (sSnap.exists ? sSnap.data() : (uSnap.exists ? uSnap.data() : null)) || {};
-        if (prof.isDisabled === true || prof.isActive === false) {
-            throw new functions.https.HttpsError('permission-denied', 'Account is disabled or inactive.');
-        }
-        if (prof.roleId === 'role-super-admin' || prof.roleId === 'super-admin' || prof.type === 'Admin' || (Array.isArray(prof.roles) && prof.roles.includes('super-admin'))) {
-            isSuperAdmin = true;
-        }
-    }
-
-    if (!isSuperAdmin) {
-        throw new functions.https.HttpsError('permission-denied', 'Only SuperAdmin can trigger Google Sheets synchronization.');
+    // SEC-13 / UDF-AUD-231: Permission-gated via SYSTEM_SYNC_DRIVE_SHEETS (site-scoped for non-SuperAdmins)
+    const db = admin.firestore();
+    const authz = await resolveStaffAuthz(db, request.auth.uid, request.auth.token || {}, { includeSupervisorSites: true });
+    await assertPortalWritable(db, authz.isSuperAdmin);
+    if (!authz.isSuperAdmin && !authz.permissions.includes('SYSTEM_SYNC_DRIVE_SHEETS')) {
+        throw new functions.https.HttpsError('permission-denied', 'Missing permission SYSTEM_SYNC_DRIVE_SHEETS to trigger Google Sheets synchronization.');
     }
 
     const { submissionId } = request.data || {};
@@ -7368,12 +8199,17 @@ exports.syncSubmissionToSheetsServer = secureOnCall({ timeoutSeconds: 120 }, asy
     }
 
     try {
-        const db = admin.firestore();
         const subSnap = await db.collection('onboarding_submissions').doc(submissionId).get();
         if (!subSnap.exists) {
             throw new functions.https.HttpsError('not-found', `Submission ${submissionId} not found.`);
         }
         const data = subSnap.data() || {};
+        assertStaffHasSiteAccess(
+            authz,
+            collectRecordSiteIds(data),
+            ['SUBMISSIONS_VIEW_SCOPE_ALL', 'EMPLOYEES_VIEW_SCOPE_ALL', 'MANAGE_ALL_SITES'],
+            'You do not have site management authority to sync this submission to Sheets.'
+        );
         const formData = data.formData || data.data || {};
         const folderUrl = data.driveFolderUrl || '';
 
@@ -7385,9 +8221,10 @@ exports.syncSubmissionToSheetsServer = secureOnCall({ timeoutSeconds: 120 }, asy
             googleSheetsSyncStatus: status
         });
 
-        return { success: true, status };
+        return { success: isSheetsSuccess, status };
     } catch (err) {
         console.error(`[syncSubmissionToSheetsServer] Error syncing ${submissionId}:`, err);
+        if (err instanceof functions.https.HttpsError) throw err;
         throw new functions.https.HttpsError('internal', err.message || 'Sheets sync failed');
     }
 });
@@ -7396,13 +8233,12 @@ exports.syncSubmissionToSheetsServer = secureOnCall({ timeoutSeconds: 120 }, asy
  * SEC-05: Rate-limited draft submission retrieval with 24-hour IP ban on brute-force attempts.
  */
 exports.getDraftSubmissionSecure = secureOnCall(async (request) => {
-    const rawIp = (request.rawRequest && (
-        request.rawRequest.headers['cf-connecting-ip'] || 
-        request.rawRequest.headers['x-forwarded-for'] || 
-        request.rawRequest.ip
-    )) || 'unknown_ip';
+    if (!request.auth) {
+        throw new functions.https.HttpsError('unauthenticated', 'Must be authenticated to resume a draft.');
+    }
 
-    const clientIp = String(rawIp).split(',')[0].trim().replace(/[^a-zA-Z0-9_-]/g, '_');
+    const rawIp = resolveClientIp(request);
+    const clientIp = rawIp.replace(/[^a-zA-Z0-9_-]/g, '_');
     const db = admin.firestore();
     const now = Date.now();
     const ONE_DAY_MS = 24 * 60 * 60 * 1000;
@@ -7466,12 +8302,11 @@ exports.getDraftSubmissionSecure = secureOnCall(async (request) => {
     }
 
     const draftData = docSnap.data() || {};
-    if (request.auth && request.auth.uid && !draftData.isGoogleDraft && draftData.ownerUid !== request.auth.uid) {
-        await docSnap.ref.update({
-            activeSessionUid: request.auth.uid,
-            lastUpdated: new Date().toISOString()
-        }).catch(() => {});
-        draftData.activeSessionUid = request.auth.uid;
+    if (draftData.isGoogleDraft && draftData.ownerUid && draftData.ownerUid !== request.auth.uid) {
+        const isStaff = request.auth.token?.isAdmin === true || request.auth.token?.isSuperAdmin === true;
+        if (!isStaff) {
+            throw new functions.https.HttpsError('permission-denied', 'This Google draft belongs to a different account.');
+        }
     }
     return { id: docSnap.id, data: draftData };
 });
@@ -7490,37 +8325,26 @@ exports.permanentDeleteEmployeeServer = secureOnCall({ timeoutSeconds: 300, memo
         throw new functions.https.HttpsError('unauthenticated', 'Must be authenticated to delete employee records.');
     }
     const token = request.auth.token || {};
-    if (token.isDisabled === true) {
-        throw new functions.https.HttpsError('permission-denied', 'Account is disabled.');
-    }
+    const db = admin.firestore();
+    const uid = request.auth.uid;
+    const authz = await resolveStaffAuthz(db, uid, token, { includeSupervisorSites: true });
+    await assertPortalWritable(db, authz.isSuperAdmin);
+
+    const isSuperAdmin = authz.isSuperAdmin;
+    const permissions = authz.permissions;
 
     const { employeeId, employeeName, deep } = request.data || {};
     if (!employeeId || typeof employeeId !== 'string') {
         throw new functions.https.HttpsError('invalid-argument', 'employeeId is required.');
     }
 
-    const db = admin.firestore();
-    const uid = request.auth.uid;
-    const isSuperAdmin = token.isSuperAdmin === true || token.roleId === 'role-super-admin' || token.roleId === 'super-admin';
-    const permissions = Array.isArray(token.permissions) ? token.permissions : [];
-
-    // Authorization: SuperAdmin or DELETE_EMPLOYEE / SUBMISSIONS_APPROVE
-    if (!isSuperAdmin && !permissions.includes('DELETE_EMPLOYEE') && !permissions.includes('SUBMISSIONS_APPROVE')) {
-        const saSnap = await db.collection('staff_accounts').doc(uid).get();
-        if (saSnap.exists && (saSnap.data().isDisabled === true || saSnap.data().isActive === false)) {
-            throw new functions.https.HttpsError('permission-denied', 'Account is disabled or inactive.');
-        }
-        const roleId = saSnap.exists ? saSnap.data().roleId : null;
-        let allowed = roleId === 'role-super-admin' || roleId === 'super-admin';
-        if (!allowed && roleId) {
-            const roleSnap = await db.collection('roles').doc(roleId).get();
-            if (roleSnap.exists && Array.isArray(roleSnap.data().permissions)) {
-                allowed = roleSnap.data().permissions.includes('DELETE_EMPLOYEE') || roleSnap.data().permissions.includes('SUBMISSIONS_APPROVE');
-            }
-        }
-        if (!allowed) {
-            throw new functions.https.HttpsError('permission-denied', 'Missing permission to permanently delete employee records.');
-        }
+    // Authorization: SuperAdmin or DELETE_EMPLOYEE / DELETE_SUBMISSION / SUBMISSIONS_APPROVE (UDF-AUD-39)
+    const hasDeletePerm = isSuperAdmin ||
+        permissions.includes('DELETE_EMPLOYEE') ||
+        permissions.includes('DELETE_SUBMISSION') ||
+        permissions.includes('SUBMISSIONS_APPROVE');
+    if (!hasDeletePerm) {
+        throw new functions.https.HttpsError('permission-denied', 'Missing permission to permanently delete employee or submission records.');
     }
 
     // Resolve employee document
@@ -7538,23 +8362,25 @@ exports.permanentDeleteEmployeeServer = secureOnCall({ timeoutSeconds: 300, memo
 
     const empData = empSnap && empSnap.exists ? empSnap.data() : {};
     const subData = subSnap && subSnap.exists ? subSnap.data() : {};
-    const siteId = empData.currentSiteId || subData.siteId || '';
+    const siteId = empData.currentSiteId || empData.siteId || subData.siteId || '';
 
-    // Site authority check for non-SuperAdmins
-    if (siteId && !isSuperAdmin) {
+    // Site authority check for non-SuperAdmins using verified Firestore sites/permissions (UDF-AUD-10)
+    if (!isSuperAdmin) {
         const hasGlobalScope = permissions.includes('EMPLOYEES_VIEW_SCOPE_ALL') ||
             permissions.includes('SUBMISSIONS_VIEW_SCOPE_ALL') ||
             permissions.includes('MANAGE_SITES') ||
             permissions.includes('MANAGE_ALL_SITES');
-        const sitesManaged = Array.isArray(token.sitesManaged) ? token.sitesManaged : [];
-        if (!hasGlobalScope && !sitesManaged.includes(siteId)) {
-            throw new functions.https.HttpsError('permission-denied', `You do not have management authority for site "${siteId}".`);
+        if (!hasGlobalScope && (!siteId || !authz.sitesManaged.includes(siteId))) {
+            throw new functions.https.HttpsError('permission-denied', `You do not have management authority for site "${siteId || 'Unassigned'}".`);
         }
     }
 
     // Collect all associated identifiers
     const allIds = new Set();
-    [employeeId, empSnap?.id, empData.employeeId, empData.portalId, empData.uid, empData.linkedUid, subSnap?.id, subData.employeeId, subData.portalId, subData.uid, subData.linkedUid]
+    [
+        employeeId, empSnap?.id, empData.employeeId, empData.portalId, empData.uid, empData.linkedUid, empData.googleUid,
+        subSnap?.id, subData.employeeId, subData.portalId, subData.uid, subData.linkedUid, subData.googleUid
+    ]
         .filter(id => id && typeof id === 'string')
         .forEach(id => allIds.add(id.trim()));
 
@@ -7613,6 +8439,9 @@ exports.permanentDeleteEmployeeServer = secureOnCall({ timeoutSeconds: 300, memo
         { name: 'disciplinary_actions', field: 'targetUserId' },
         { name: 'notifications', field: 'targetUserId' },
         { name: 'gamification_logs', field: 'userId' },
+        { name: 'gamification_logs', field: 'userUid' },
+        { name: 'daily_quiz_logs', field: 'userId' },
+        { name: 'daily_quiz_logs', field: 'userUid' },
         { name: 'user_engagement', directId: true },
         { name: 'leave_balances', directId: true },
         { name: 'leave_balances', field: 'employeeId' },
@@ -7621,7 +8450,8 @@ exports.permanentDeleteEmployeeServer = secureOnCall({ timeoutSeconds: 300, memo
         { name: 'bgv_records', field: 'employeeId' },
         { name: 'correction_requests', field: 'targetId' },
         { name: 'correction_requests', field: 'submissionId' },
-        { name: 'draft_submissions', field: 'ownerUid' }
+        { name: 'draft_submissions', field: 'ownerUid' },
+        { name: 'recycle_bin', field: 'originalId' }
     ];
 
     for (const target of collectionsToClean) {
@@ -7649,13 +8479,44 @@ exports.permanentDeleteEmployeeServer = secureOnCall({ timeoutSeconds: 300, memo
         }
     }
 
-    // 3. Delete Primary Records
+    // 3. Delete Primary Records & any legacy universal recycle_bin copies (UDF-AUD-38)
     const mainBatch = db.batch();
     for (const id of idList) {
         mainBatch.delete(db.collection('employees').doc(id));
         mainBatch.delete(db.collection('onboarding_submissions').doc(id));
     }
+    const idArray = Array.from(idList).filter(Boolean);
+    for (let i = 0; i < idArray.length; i += 10) {
+        const chunk = idArray.slice(i, i + 10);
+        try {
+            const binSnap = await db.collection('recycle_bin').where('originalId', 'in', chunk).get();
+            binSnap.docs.forEach((d) => {
+                const t = String(d.data()?.itemType || '').toUpperCase();
+                if (t === 'EMPLOYEE' || t === 'SUBMISSION') {
+                    mainBatch.delete(d.ref);
+                }
+            });
+        } catch (binCleanupErr) {
+            console.warn('[permanentDeleteEmployeeServer] Non-fatal recycle_bin cleanup error:', binCleanupErr.message);
+        }
+    }
     await mainBatch.commit().catch(() => {});
+
+    // 3b. Delete linked employee Auth user(s) if not an active staff account
+    const authUidsToDelete = Array.from(new Set(
+        [empData.linkedUid, empData.uid, empData.googleUid, subData.linkedUid, subData.uid, subData.googleUid]
+            .filter(u => u && typeof u === 'string' && u !== 'none' && u.length > 5)
+    ));
+    for (const authUid of authUidsToDelete) {
+        try {
+            const staffCheck = await db.collection('staff_accounts').doc(authUid).get();
+            if (!staffCheck.exists) {
+                await admin.auth().deleteUser(authUid);
+            }
+        } catch (authDelErr) {
+            // Non-fatal if user already deleted or doesn't exist
+        }
+    }
 
     // 4. Server Audit Log
     await db.collection('audit_logs').add({
@@ -7666,8 +8527,8 @@ exports.permanentDeleteEmployeeServer = secureOnCall({ timeoutSeconds: 300, memo
         targetId: employeeId,
         targetName: resolvedName,
         actorId: uid,
-        actorEmail: token.email || 'Admin',
-        actorName: token.name || token.email || 'Admin',
+        actorEmail: authz.email || token.email || 'Admin',
+        actorName: authz.name || token.name || token.email || 'Admin',
         details: `Permanently deleted employee ${resolvedName} (${employeeId}) and ${totalDeleted} associated record(s).`,
         timestamp: admin.firestore.FieldValue.serverTimestamp()
     }).catch(() => {});
@@ -7742,41 +8603,26 @@ exports.restoreRecycleBinServer = secureOnCall({ timeoutSeconds: 60 }, async (re
         throw new functions.https.HttpsError('unauthenticated', 'Must be authenticated to restore records.');
     }
     const token = request.auth.token || {};
-    if (token.isDisabled === true) {
-        throw new functions.https.HttpsError('permission-denied', 'Account is disabled.');
-    }
+    const db = admin.firestore();
+    const authz = await resolveStaffAuthz(db, request.auth.uid, token, { includeSupervisorSites: true });
+    await assertPortalWritable(db, authz.isSuperAdmin);
+
+    const isSuperAdmin = authz.isSuperAdmin;
+    const permissions = authz.permissions;
 
     const { recycleBinItemId, restoreSiteLinks = true } = request.data || {};
     if (!recycleBinItemId || typeof recycleBinItemId !== 'string') {
         throw new functions.https.HttpsError('invalid-argument', 'recycleBinItemId is required.');
     }
 
-    const db = admin.firestore();
-    const isSuperAdmin = token.isSuperAdmin === true || token.roleId === 'role-super-admin' || token.roleId === 'super-admin';
-    const permissions = Array.isArray(token.permissions) ? token.permissions : [];
-
     // Authorization: SuperAdmin or EMPLOYEES_TAB_RECYCLE_BIN / DELETE_EMPLOYEE / EMPLOYEES_ACTION_RESTORE
-    let hasRestorePerm = isSuperAdmin || 
+    const hasRestorePerm = isSuperAdmin || 
         permissions.includes('EMPLOYEES_TAB_RECYCLE_BIN') || 
         permissions.includes('DELETE_EMPLOYEE') ||
         permissions.includes('EMPLOYEES_ACTION_RESTORE');
 
     if (!hasRestorePerm) {
-        const saSnap = await db.collection('staff_accounts').doc(request.auth.uid).get();
-        const saData = saSnap.exists ? saSnap.data() : null;
-        if (!saData || saData.isDisabled === true || saData.isActive === false) {
-            throw new functions.https.HttpsError('permission-denied', 'Missing permission to restore items from Recycle Bin.');
-        }
-        let allowed = saData.roleId === 'role-super-admin' || saData.roleId === 'super-admin';
-        if (!allowed && saData.permissionOverrides?.EMPLOYEES_ACTION_RESTORE === true) allowed = true;
-        if (!allowed && saData.roleId) {
-            const roleSnap = await db.collection('roles').doc(saData.roleId).get();
-            const rolePerms = (roleSnap.exists && roleSnap.data().isDisabled !== true && Array.isArray(roleSnap.data().permissions)) ? roleSnap.data().permissions : [];
-            allowed = rolePerms.includes('EMPLOYEES_TAB_RECYCLE_BIN') || rolePerms.includes('DELETE_EMPLOYEE') || rolePerms.includes('EMPLOYEES_ACTION_RESTORE');
-        }
-        if (!allowed) {
-            throw new functions.https.HttpsError('permission-denied', 'Missing permission to restore items from Recycle Bin.');
-        }
+        throw new functions.https.HttpsError('permission-denied', 'Missing permission to restore items from Recycle Bin.');
     }
 
     const binSnap = await db.collection('recycle_bin').doc(recycleBinItemId).get();
@@ -7786,41 +8632,39 @@ exports.restoreRecycleBinServer = secureOnCall({ timeoutSeconds: 60 }, async (re
 
     const binItem = binSnap.data() || {};
     const { itemType, originalId, data, metadata } = binItem;
+    const normalizedType = String(itemType || '').toUpperCase();
 
     // SEC-07: Restoring STAFF or ROLE documents is strictly SuperAdmin only
-    if (['STAFF', 'ROLE'].includes(String(itemType || '').toUpperCase()) && !isSuperAdmin) {
+    if (['STAFF', 'ROLE', 'USER', 'WORKFLOW'].includes(normalizedType) && !isSuperAdmin) {
         throw new functions.https.HttpsError('permission-denied', 'Only SuperAdmin can restore Staff accounts or Roles.');
     }
-    if (String(itemType || '').toUpperCase() === 'SITE' && !isSuperAdmin && !permissions.includes('SITES_MANAGE') && !permissions.includes('MANAGE_SITES')) {
+    if (normalizedType === 'SITE' && !isSuperAdmin && !permissions.includes('SITES_MANAGE') && !permissions.includes('MANAGE_SITES')) {
         throw new functions.https.HttpsError('permission-denied', 'Only authorized staff can restore Sites.');
     }
-    if (String(itemType || '').toUpperCase() === 'DESIGNATION' && !isSuperAdmin && !permissions.includes('MANAGE_SYSTEM')) {
+    if (normalizedType === 'DESIGNATION' && !isSuperAdmin && !permissions.includes('MANAGE_SYSTEM')) {
         throw new functions.https.HttpsError('permission-denied', 'Only authorized staff can restore Designations.');
     }
-    if (String(itemType || '').toUpperCase() === 'VACANCY' && !isSuperAdmin && !permissions.includes('VACANCIES_MANAGE')) {
+    if (normalizedType === 'VACANCY' && !isSuperAdmin && !permissions.includes('VACANCIES_MANAGE')) {
         throw new functions.https.HttpsError('permission-denied', 'Only authorized staff can restore Vacancies.');
     }
-    if (String(itemType || '').toUpperCase() === 'INVITE' && !isSuperAdmin && !permissions.includes('INVITES_REACTIVATE') && !permissions.includes('INVITES_MANAGE')) {
+    if (normalizedType === 'INVITE' && !isSuperAdmin && !permissions.includes('INVITES_REACTIVATE') && !permissions.includes('INVITES_MANAGE')) {
         throw new functions.https.HttpsError('permission-denied', 'Only authorized staff can restore Referral Invites.');
     }
 
-    // Site-scoping authorization for non-SuperAdmins on EMPLOYEE and SUBMISSION (UDF-AUD-235)
-    if (!isSuperAdmin && ['EMPLOYEE', 'SUBMISSION'].includes(String(itemType || '').toUpperCase())) {
-        const itemSiteId = data?.currentSiteId || data?.siteId || metadata?.siteId || '';
+    // Site-scoping authorization for non-SuperAdmins across EMPLOYEE, SUBMISSION, SITE, VACANCY, and INVITE (UDF-AUD-235 / UDF-AUD-10)
+    if (!isSuperAdmin && ['EMPLOYEE', 'SUBMISSION', 'SITE', 'VACANCY', 'INVITE'].includes(normalizedType)) {
+        const itemSiteId = normalizedType === 'SITE'
+            ? (originalId || data?.id || binItem.siteId || '')
+            : (data?.currentSiteId || data?.siteId || metadata?.siteId || binItem.siteId || '');
         const hasGlobalScope = permissions.includes('EMPLOYEES_VIEW_SCOPE_ALL') ||
             permissions.includes('SUBMISSIONS_VIEW_SCOPE_ALL') ||
-            permissions.includes('MANAGE_ALL_SITES');
-        
-        let callerSites = Array.isArray(token.sitesManaged) ? token.sitesManaged : [];
-        if (callerSites.length === 0) {
-            const saSnap = await db.collection('staff_accounts').doc(request.auth.uid).get();
-            if (saSnap.exists) {
-                callerSites = Array.isArray(saSnap.data()?.sitesManaged) ? saSnap.data().sitesManaged : [];
-            }
-        }
+            permissions.includes('MANAGE_ALL_SITES') ||
+            (normalizedType === 'INVITE' && permissions.includes('INVITES_VIEW_SCOPE_ALL'));
 
-        if (!hasGlobalScope && itemSiteId && !callerSites.includes(itemSiteId)) {
-            throw new functions.https.HttpsError('permission-denied', `You do not have management authority to restore records for site "${itemSiteId}".`);
+        if (!hasGlobalScope) {
+            if (!itemSiteId || !authz.sitesManaged.includes(itemSiteId)) {
+                throw new functions.https.HttpsError('permission-denied', `You do not have management authority to restore ${normalizedType} records for site "${itemSiteId || 'Unassigned'}".`);
+            }
         }
     }
 
@@ -7952,7 +8796,7 @@ exports.restoreRecycleBinServer = secureOnCall({ timeoutSeconds: 60 }, async (re
             await db.collection('vacancies').doc(originalId).set({
                 ...(data || {}),
                 id: originalId,
-                status: 'Open',
+                status: (data && data.status === 'Closed') ? 'Closed' : (data?.status || 'Open'),
                 isDeleted: false,
                 restoredAt: nowIso
             }, { merge: true });
@@ -8011,66 +8855,42 @@ exports.deleteSiteServer = secureOnCall({ timeoutSeconds: 60 }, async (request) 
         throw new functions.https.HttpsError('unauthenticated', 'Must be authenticated to delete a site.');
     }
     const token = request.auth.token || {};
-    if (token.isDisabled === true) {
-        throw new functions.https.HttpsError('permission-denied', 'Account is disabled.');
-    }
+    const db = admin.firestore();
+    const authz = await resolveStaffAuthz(db, request.auth.uid, token, { includeSupervisorSites: true });
+    await assertPortalWritable(db, authz.isSuperAdmin);
+
+    const isSuperAdmin = authz.isSuperAdmin;
+    const permissions = authz.permissions;
 
     const { siteId, siteName } = request.data || {};
     if (!siteId || typeof siteId !== 'string') {
         throw new functions.https.HttpsError('invalid-argument', 'siteId is required.');
     }
 
-    const db = admin.firestore();
-    const isSuperAdmin = token.isSuperAdmin === true || token.roleId === 'role-super-admin' || token.roleId === 'super-admin';
-    const permissions = Array.isArray(token.permissions) ? token.permissions : [];
-
-    // Authorization: SuperAdmin or SITES_DELETE / MANAGE_SITES / SITES_MANAGE
-    let hasSitePerm = isSuperAdmin || 
-        permissions.includes('SITES_DELETE') || 
-        permissions.includes('MANAGE_SITES') || 
-        permissions.includes('SITES_MANAGE');
-
+    // Authorization: strictly SuperAdmin or SITES_DELETE (UDF-AUD-84)
+    const hasSitePerm = isSuperAdmin || permissions.includes('SITES_DELETE');
     if (!hasSitePerm) {
-        const saSnap = await db.collection('staff_accounts').doc(request.auth.uid).get();
-        const saData = saSnap.exists ? saSnap.data() : null;
-        if (!saData || saData.isDisabled === true || saData.isActive === false) {
-            throw new functions.https.HttpsError('permission-denied', 'Missing permission to delete sites.');
-        }
-        let allowed = saData.roleId === 'role-super-admin' || saData.roleId === 'super-admin';
-        if (!allowed && saData.roleId) {
-            const roleSnap = await db.collection('roles').doc(saData.roleId).get();
-            const rolePerms = (roleSnap.exists && Array.isArray(roleSnap.data().permissions)) ? roleSnap.data().permissions : [];
-            allowed = rolePerms.includes('SITES_DELETE') || rolePerms.includes('MANAGE_SITES') || rolePerms.includes('SITES_MANAGE');
-        }
-        if (!allowed) {
-            throw new functions.https.HttpsError('permission-denied', 'Missing permission to delete sites.');
-        }
+        throw new functions.https.HttpsError('permission-denied', 'Missing permission SITES_DELETE to delete sites.');
     }
 
     if (!isSuperAdmin) {
-        const saSnap = await db.collection('staff_accounts').doc(request.auth.uid).get();
-        const saData = saSnap.exists ? saSnap.data() : null;
-        const roleSnap = saData?.roleId ? await db.collection('roles').doc(saData.roleId).get() : null;
-        const roleData = roleSnap?.exists ? roleSnap.data() : null;
-        const hasGlobal = permissions.includes('MANAGE_ALL_SITES') || (roleData && Array.isArray(roleData.permissions) && roleData.permissions.includes('MANAGE_ALL_SITES'));
-        if (!hasGlobal) {
-            const managedSites = Array.isArray(token.sitesManaged) && token.sitesManaged.length > 0 ? token.sitesManaged : (Array.isArray(saData?.sitesManaged) ? saData.sitesManaged : []);
-            if (!managedSites.includes(siteId)) {
-                throw new functions.https.HttpsError('permission-denied', 'You can only delete sites within your assigned branch scope.');
-            }
+        const hasGlobal = permissions.includes('MANAGE_ALL_SITES');
+        if (!hasGlobal && !authz.sitesManaged.includes(siteId)) {
+            throw new functions.https.HttpsError('permission-denied', 'You can only delete sites within your assigned branch scope.');
         }
     }
 
-    // 1. Dependency Check: Active employees assigned to site
-    const [empBySiteId, empByCurrentSiteId] = await Promise.all([
+    // 1. Dependency Check: Active employees assigned to site via siteId, currentSiteId, or assignedSiteIds (UDF-AUD-236)
+    const [empBySiteId, empByCurrentSiteId, empByAssignedSiteIds] = await Promise.all([
         db.collection('employees').where('siteId', '==', siteId).get(),
-        db.collection('employees').where('currentSiteId', '==', siteId).get()
+        db.collection('employees').where('currentSiteId', '==', siteId).get(),
+        db.collection('employees').where('assignedSiteIds', 'array-contains', siteId).get()
     ]);
 
     const activeEmployees = new Set();
-    [...empBySiteId.docs, ...empByCurrentSiteId.docs].forEach(d => {
+    [...empBySiteId.docs, ...empByCurrentSiteId.docs, ...empByAssignedSiteIds.docs].forEach(d => {
         const ed = d.data();
-        if (ed.isActive !== false && ed.status !== 'Relieved') {
+        if (!ed.isDeleted && !ed.deletedAt && ed.isActive !== false && ed.status !== 'Relieved' && ed.isRelieved !== true) {
             activeEmployees.add(d.id);
         }
     });
@@ -8157,6 +8977,7 @@ exports.deleteSiteServer = secureOnCall({ timeoutSeconds: 60 }, async (request) 
     batch.set(binRef, {
         itemType: 'SITE',
         originalId: siteId,
+        siteId: siteId,
         name: resolvedSiteName,
         title: resolvedSiteName,
         subtitle: `${targetSite.city || ''}, ${targetSite.state || ''}`.trim().replace(/^,\s*|,\s*$/g, ''),
@@ -8207,9 +9028,13 @@ exports.promoteEmployeeServer = secureOnCall({ timeoutSeconds: 60 }, async (requ
         throw new functions.https.HttpsError('unauthenticated', 'Must be authenticated to promote an employee.');
     }
     const token = request.auth.token || {};
-    if (token.isDisabled === true) {
-        throw new functions.https.HttpsError('permission-denied', 'Account is disabled.');
-    }
+    const db = admin.firestore();
+    const uid = request.auth.uid;
+    const authz = await resolveStaffAuthz(db, uid, token, { includeSupervisorSites: true });
+    await assertPortalWritable(db, authz.isSuperAdmin);
+
+    const isSuperAdmin = authz.isSuperAdmin;
+    const permissions = authz.permissions;
 
     const { employeeId, newDesignation, effectiveDate, newSiteId, newSiteName, referenceNo, remarks, promotedBy } = request.data || {};
     if (!employeeId || typeof employeeId !== 'string') {
@@ -8219,36 +9044,15 @@ exports.promoteEmployeeServer = secureOnCall({ timeoutSeconds: 60 }, async (requ
         throw new functions.https.HttpsError('invalid-argument', 'newDesignation is required.');
     }
 
-    const db = admin.firestore();
-    const uid = request.auth.uid;
-    const isSuperAdmin = token.isSuperAdmin === true || token.roleId === 'role-super-admin' || token.roleId === 'super-admin';
-    const permissions = Array.isArray(token.permissions) ? token.permissions : [];
-
     // Authorization check
-    let hasPerm = isSuperAdmin ||
+    const hasPerm = isSuperAdmin ||
         permissions.includes('EMPLOYEES_ACTION_PROMOTE') ||
         permissions.includes('EMPLOYEES_EDIT_PROFILE') ||
         permissions.includes('EMPLOYEES_MANAGE_DEPLOYMENTS') ||
         permissions.includes('SUBMISSIONS_APPROVE');
 
     if (!hasPerm) {
-        const saSnap = await db.collection('staff_accounts').doc(request.auth.uid).get();
-        const saData = saSnap.exists ? saSnap.data() : null;
-        if (!saData || saData.isDisabled === true || saData.isActive === false) {
-            throw new functions.https.HttpsError('permission-denied', 'Missing permission to promote employees.');
-        }
-        let allowed = saData.roleId === 'role-super-admin' || saData.roleId === 'super-admin';
-        if (!allowed && saData.roleId) {
-            const roleSnap = await db.collection('roles').doc(saData.roleId).get();
-            const rolePerms = (roleSnap.exists && Array.isArray(roleSnap.data().permissions)) ? roleSnap.data().permissions : [];
-            allowed = rolePerms.includes('EMPLOYEES_ACTION_PROMOTE') ||
-                rolePerms.includes('EMPLOYEES_EDIT_PROFILE') ||
-                rolePerms.includes('EMPLOYEES_MANAGE_DEPLOYMENTS') ||
-                rolePerms.includes('SUBMISSIONS_APPROVE');
-        }
-        if (!allowed) {
-            throw new functions.https.HttpsError('permission-denied', 'Missing permission to promote employees.');
-        }
+        throw new functions.https.HttpsError('permission-denied', 'Missing permission to promote employees.');
     }
 
     const empSnap = await resolveEmployeeDocAdmin(db, employeeId);
@@ -8257,21 +9061,20 @@ exports.promoteEmployeeServer = secureOnCall({ timeoutSeconds: 60 }, async (requ
     }
 
     const empData = empSnap.data();
-    const currentSiteId = empData.currentSiteId || '';
+    const currentSiteId = empData.currentSiteId || empData.siteId || '';
 
-    // Multi-tenant Site scope check
+    // Multi-tenant Site scope check (UDF-AUD-10)
     if (!isSuperAdmin) {
         const hasGlobalScope = permissions.includes('EMPLOYEES_VIEW_SCOPE_ALL') ||
             permissions.includes('SUBMISSIONS_VIEW_SCOPE_ALL') ||
             permissions.includes('MANAGE_SITES') ||
             permissions.includes('MANAGE_ALL_SITES');
-        const sitesManaged = Array.isArray(token.sitesManaged) ? token.sitesManaged : [];
 
         if (!hasGlobalScope) {
-            if (currentSiteId && !sitesManaged.includes(currentSiteId)) {
-                throw new functions.https.HttpsError('permission-denied', `You do not have management authority for site "${currentSiteId}".`);
+            if (!currentSiteId || !authz.sitesManaged.includes(currentSiteId)) {
+                throw new functions.https.HttpsError('permission-denied', `You do not have management authority for site "${currentSiteId || 'Unassigned'}".`);
             }
-            if (newSiteId && !sitesManaged.includes(newSiteId)) {
+            if (newSiteId && !authz.sitesManaged.includes(newSiteId)) {
                 throw new functions.https.HttpsError('permission-denied', `You do not have management authority for target transfer site "${newSiteId}".`);
             }
         }
@@ -8377,9 +9180,12 @@ exports.bulkImportEmployeesServer = secureOnCall({ timeoutSeconds: 300, memory: 
         throw new functions.https.HttpsError('unauthenticated', 'Must be authenticated to bulk import employees.');
     }
     const token = request.auth.token || {};
-    if (token.isDisabled === true) {
-        throw new functions.https.HttpsError('permission-denied', 'Account is disabled.');
-    }
+    const db = admin.firestore();
+    const authz = await resolveStaffAuthz(db, request.auth.uid, token, { includeSupervisorSites: true });
+    await assertPortalWritable(db, authz.isSuperAdmin);
+
+    const isSuperAdmin = authz.isSuperAdmin;
+    const permissions = authz.permissions;
 
     const { rows, options } = request.data || {};
     if (!Array.isArray(rows) || rows.length === 0) {
@@ -8389,32 +9195,31 @@ exports.bulkImportEmployeesServer = secureOnCall({ timeoutSeconds: 300, memory: 
         throw new functions.https.HttpsError('invalid-argument', 'Maximum 2,000 rows can be imported per batch.');
     }
 
-    const db = admin.firestore();
-    const isSuperAdmin = token.isSuperAdmin === true || token.roleId === 'role-super-admin' || token.roleId === 'super-admin';
-    const permissions = Array.isArray(token.permissions) ? token.permissions : [];
-
-    let hasBulkPerm = isSuperAdmin || permissions.includes('EMPLOYEES_IMPORT');
+    const hasBulkPerm = isSuperAdmin || permissions.includes('EMPLOYEES_IMPORT');
     if (!hasBulkPerm) {
-        const saSnap = await db.collection('staff_accounts').doc(request.auth.uid).get();
-        const saData = saSnap.exists ? saSnap.data() : null;
-        if (!saData || saData.isDisabled === true || saData.isActive === false) {
-            throw new functions.https.HttpsError('permission-denied', 'Missing permission EMPLOYEES_IMPORT.');
-        }
-        let allowed = saData.roleId === 'role-super-admin' || saData.roleId === 'super-admin';
-        if (!allowed && saData.roleId) {
-            const roleSnap = await db.collection('roles').doc(saData.roleId).get();
-            const rolePerms = (roleSnap.exists && Array.isArray(roleSnap.data().permissions)) ? roleSnap.data().permissions : [];
-            allowed = rolePerms.includes('EMPLOYEES_IMPORT');
-        }
-        if (!allowed) {
-            throw new functions.https.HttpsError('permission-denied', 'Missing permission EMPLOYEES_IMPORT.');
-        }
+        throw new functions.https.HttpsError('permission-denied', 'Missing permission EMPLOYEES_IMPORT.');
     }
 
-    const { generateIds = true, overwriteMode = 'skip', idPrefix = 'HY' } = options || {};
+    const { generateIds = true, overwriteMode = 'skip', idPrefix = 'HY', importMode = 'ACTIVE', defaultStatus = 'Active' } = options || {};
+    const normalizedImportMode = String(importMode || 'ACTIVE').toUpperCase();
+    const isIncompleteMode = normalizedImportMode === 'INCOMPLETE' || String(defaultStatus || '').toLowerCase() === 'incomplete';
+    const isRelievedMode = String(defaultStatus || '').toLowerCase() === 'relieved';
 
     const sitesSnap = await db.collection('settings').doc('sites').get();
     const siteList = sitesSnap.exists ? (sitesSnap.data().sites || []) : [];
+
+    // Preload existing employeeIds to guarantee collision-free batch ID generation (UDF-AUD-237)
+    const usedEmpIds = new Set();
+    try {
+        const [empIdSnap, subIdSnap] = await Promise.all([
+            db.collection('employees').select('employeeId').get(),
+            db.collection('onboarding_submissions').select('employeeId').get()
+        ]);
+        empIdSnap.forEach(d => { const e = d.data()?.employeeId; if (e) usedEmpIds.add(String(e).trim().toUpperCase()); });
+        subIdSnap.forEach(d => { const e = d.data()?.employeeId; if (e) usedEmpIds.add(String(e).trim().toUpperCase()); });
+    } catch (preloadErr) {
+        console.warn('[bulkImportEmployeesServer] Could not preload employee IDs:', preloadErr.message);
+    }
 
     let successfulImports = 0;
     let failedImports = 0;
@@ -8425,6 +9230,7 @@ exports.bulkImportEmployeesServer = secureOnCall({ timeoutSeconds: 300, memory: 
     const nowIso = now.toISOString();
     const year = now.getFullYear();
     const month = String(now.getMonth() + 1).padStart(2, '0');
+    const crypto = require('crypto');
 
     // Process in batches of 200 (2 writes per row = 400 ops, safely below Firestore 500-op limit - UDF-AUD-438)
     const CHUNK_SIZE = 200;
@@ -8445,7 +9251,7 @@ exports.bulkImportEmployeesServer = secureOnCall({ timeoutSeconds: 300, memory: 
                 }
 
                 // Resolve site
-                const loc = (row.location || '').trim();
+                const loc = (row.location || row.siteName || row.siteId || '').trim();
                 const matchedSite = siteList.find(s => s && (
                     (s.name && s.name.toLowerCase() === loc.toLowerCase()) ||
                     (s.code && s.code.toLowerCase() === loc.toLowerCase()) ||
@@ -8455,11 +9261,17 @@ exports.bulkImportEmployeesServer = secureOnCall({ timeoutSeconds: 300, memory: 
                 const siteId = matchedSite?.id || '';
                 const siteName = matchedSite?.name || loc;
 
-                // Resolve Employee ID
-                let empId = (row.employeeId || '').trim();
+                // Resolve Employee ID with collision guard (UDF-AUD-237)
+                let empId = (row.employeeId || '').trim().toUpperCase();
                 if (!empId && generateIds) {
-                    const randDigits = Math.floor(100000 + Math.random() * 900000);
-                    empId = `${idPrefix}${randDigits}`;
+                    for (let attempt = 0; attempt < 25; attempt++) {
+                        const randDigits = crypto.randomInt(100000, 1000000);
+                        const candidate = `${idPrefix}${randDigits}`;
+                        if (!usedEmpIds.has(candidate)) {
+                            empId = candidate;
+                            break;
+                        }
+                    }
                 }
                 if (!empId) {
                     empId = `EMP${Date.now()}${i}`;
@@ -8468,7 +9280,7 @@ exports.bulkImportEmployeesServer = secureOnCall({ timeoutSeconds: 300, memory: 
                 // High entropy submission ID with ISO weighted polynomial checksum (UDF13-14)
                 const ENTROPY_WEIGHTS = [77, 117, 116, 104, 121, 97, 108, 97, 83, 97, 105, 82, 97, 109, 82, 101, 100, 100, 121];
                 const randBuf = new Uint32Array(2);
-                require('crypto').getRandomValues(randBuf);
+                crypto.getRandomValues(randBuf);
                 const baseToken = (randBuf[0].toString(36) + randBuf[1].toString(36)).replace(/[^a-zA-Z0-9]/g, '').slice(0, 6).toUpperCase();
                 const checkSum = Array.from(baseToken).reduce((acc, char, idx) => {
                     return acc + (char.charCodeAt(0) * (ENTROPY_WEIGHTS[idx % ENTROPY_WEIGHTS.length] || 1));
@@ -8476,59 +9288,114 @@ exports.bulkImportEmployeesServer = secureOnCall({ timeoutSeconds: 300, memory: 
                 const checkSuffix = (checkSum % 36).toString(36).toUpperCase();
                 const submissionId = `UDF-${year}${month}-${baseToken}${checkSuffix}`;
 
-                // Default password hash
-                const rawDob = row.dateOfBirth ? String(row.dateOfBirth).replace(/[^0-9]/g, '') : '01011990';
-                const rawPhone = row.phoneNumber ? String(row.phoneNumber).slice(-4) : '1234';
-                const defaultPassword = `${row.fullName.split(' ')[0]}@${rawPhone || rawDob.slice(0, 4)}`;
+                // Default password hash matching standard rule: lowercase firstname + YYYY + @last4 (UDF-AUD-25)
+                const firstName = row.fullName.trim().split(/\s+/)[0].toLowerCase().replace(/[^a-z0-9]/g, '') || 'user';
+                const dobMatch = String(row.dateOfBirth || '').match(/(19|20)\d{2}/);
+                const dobYear = dobMatch ? dobMatch[0] : '1990';
+                const phoneDigits = String(row.phoneNumber || '').replace(/\D/g, '');
+                const aadhaarDigits = String(row.aadhaarNumber || '').replace(/\D/g, '');
+                const last4 = phoneDigits.length >= 4 ? phoneDigits.slice(-4) : (aadhaarDigits.length >= 4 ? aadhaarDigits.slice(-4) : '1234');
+                const defaultPassword = `${firstName}${dobYear}@${last4}`;
                 const passwordHash = await hashPassword(defaultPassword);
 
+                const rowNeedsCompletion = row.needsProfileCompletion !== undefined
+                    ? Boolean(row.needsProfileCompletion)
+                    : (isIncompleteMode ? true : null);
+
+                // Merge flat CSV fields + row.formData + Form Builder keys (UDF-AUD-25)
+                const flatCsvFields = {};
+                const fullNameTrimmed = row.fullName.trim();
+                const designationTrimmed = (row.designation || 'Security Guard').trim();
+                flatCsvFields['Name'] = fullNameTrimmed;
+                flatCsvFields['7debf274-baee-4bac-a137-4b4b46719874'] = fullNameTrimmed;
+                flatCsvFields['Post of Apply'] = designationTrimmed;
+                flatCsvFields['31be5293-cb9a-4bf5-ae27-79605cb8894c'] = designationTrimmed;
+                if (siteId) {
+                    flatCsvFields['Unit or Facility'] = siteId;
+                    flatCsvFields['5f36ee22-a654-47f0-bd87-9f2dc1f8cc3d'] = siteId;
+                }
+                if (row.phoneNumber) {
+                    flatCsvFields['Contact Number'] = String(row.phoneNumber).trim();
+                    flatCsvFields['eb3617dc-9f1d-475d-a2db-005b6bc2500c'] = String(row.phoneNumber).trim();
+                }
+                if (row.dateOfBirth) {
+                    flatCsvFields['Date of Birth'] = String(row.dateOfBirth).trim();
+                    flatCsvFields['d52d265a-ad96-4fe2-84bd-ef38f73f5b12'] = String(row.dateOfBirth).trim();
+                }
+                if (row.aadhaarNumber) {
+                    flatCsvFields['Aadhar Card No'] = String(row.aadhaarNumber).trim();
+                    flatCsvFields['18855ee9-0d66-41d6-988b-128b776a8c5b'] = String(row.aadhaarNumber).trim();
+                }
+                if (row.panNumber) {
+                    flatCsvFields['PAN Card No'] = String(row.panNumber).trim().toUpperCase();
+                    flatCsvFields['da8edb18-4bed-41ca-8233-2280b97dac8d'] = String(row.panNumber).trim().toUpperCase();
+                }
+                if (row.uanNumber) {
+                    flatCsvFields['UAN No or EPFO'] = String(row.uanNumber).trim();
+                    flatCsvFields['f6665f3e-98f4-4d92-8b53-adcaa1993bbe'] = String(row.uanNumber).trim();
+                }
+                if (row.esicNumber) flatCsvFields['ESI No'] = String(row.esicNumber).trim();
+                if (row.email) flatCsvFields['email'] = String(row.email).trim().toLowerCase();
+                if (row.gender) flatCsvFields['Gender'] = String(row.gender).trim();
+                if (row.fatherName) flatCsvFields['Father Name'] = String(row.fatherName).trim();
+                if (row.motherName) flatCsvFields['Mother Name'] = String(row.motherName).trim();
+                if (row.bankName) flatCsvFields['Bank Name'] = String(row.bankName).trim();
+                if (row.accountNumber || row.bankAccountNumber) flatCsvFields['Account No'] = String(row.accountNumber || row.bankAccountNumber).trim();
+                if (row.ifscCode) flatCsvFields['IFSC Code'] = String(row.ifscCode).trim().toUpperCase();
+                if (row.branchName) flatCsvFields['Branch Name'] = String(row.branchName).trim();
+                if (row.address || row.presentAddress) flatCsvFields['Present Address'] = String(row.address || row.presentAddress).trim();
+                if (row.permanentAddress) flatCsvFields['Permanent Address'] = String(row.permanentAddress).trim();
+
+                const mergedFormData = {
+                    ...flatCsvFields,
+                    fullName: fullNameTrimmed,
+                    applicantName: fullNameTrimmed,
+                    phoneNumber: row.phoneNumber || '',
+                    designation: designationTrimmed,
+                    ...(row.formData || {})
+                };
+
                 const employeeRecord = {
-                    applicantName: row.fullName.trim(),
-                    fullName: row.fullName.trim(),
+                    applicantName: fullNameTrimmed,
+                    fullName: fullNameTrimmed,
                     employeeId: empId,
                     portalId: submissionId,
                     currentSiteId: siteId,
                     siteId: siteId,
                     assignedSiteIds: siteId ? [siteId] : [],
-                    activeAssignments: siteId ? [{ siteId, siteName, designation: (row.designation || 'Security Guard').trim(), assignedAt: nowIso }] : [],
-                    needsProfileCompletion: null,
+                    activeAssignments: siteId ? [{ siteId, siteName, designation: designationTrimmed, type: 'PRIMARY', assignedAt: nowIso }] : [],
+                    needsProfileCompletion: rowNeedsCompletion,
+                    profileCompletionStatus: rowNeedsCompletion ? 'INCOMPLETE' : 'COMPLETE',
                     siteName: siteName,
-                    designation: (row.designation || 'Security Guard').trim(),
+                    designation: designationTrimmed,
                     phoneNumber: row.phoneNumber || '',
                     dateOfBirth: row.dateOfBirth || '',
+                    ...(row.aadhaarNumber ? { aadhaarNumber: String(row.aadhaarNumber).trim() } : {}),
+                    ...(row.panNumber ? { panNumber: String(row.panNumber).trim().toUpperCase() } : {}),
+                    ...(row.uanNumber ? { uanNumber: String(row.uanNumber).trim() } : {}),
+                    ...(row.esicNumber ? { esicNumber: String(row.esicNumber).trim() } : {}),
+                    ...(row.email ? { email: String(row.email).trim().toLowerCase() } : {}),
                     joiningDate: row.joiningDate || nowIso.split('T')[0],
-                    isActive: true,
-                    isRelieved: false,
-                    profileStatus: 'active',
+                    isActive: !isRelievedMode,
+                    isRelieved: isRelievedMode,
+                    status: isRelievedMode ? 'Relieved' : (rowNeedsCompletion ? 'Pending Completion' : 'Active'),
+                    profileStatus: isRelievedMode ? 'relieved' : (rowNeedsCompletion ? 'waiting_for_employee' : 'active'),
                     passwordHash,
                     isDefaultPassword: true,
                     importedAt: nowIso,
                     importedBy: request.auth.uid,
-                    data: {
-                        fullName: row.fullName.trim(),
-                        applicantName: row.fullName.trim(),
-                        phoneNumber: row.phoneNumber || '',
-                        designation: (row.designation || 'Security Guard').trim(),
-                        ...(row.formData || {})
-                    },
-                    profileData: {
-                        fullName: row.fullName.trim(),
-                        applicantName: row.fullName.trim(),
-                        phoneNumber: row.phoneNumber || '',
-                        designation: (row.designation || 'Security Guard').trim(),
-                        ...(row.formData || {})
-                    }
+                    data: mergedFormData,
+                    profileData: mergedFormData
                 };
 
-                // Multi-tenant site authority check (UDF13-05)
-                if (siteId && !isSuperAdmin) {
+                // Multi-tenant site authority check using Firestore-verified permissions & sites (UDF13-05 / UDF-AUD-10)
+                if (!isSuperAdmin) {
                     const hasGlobalScope = permissions.includes('EMPLOYEES_VIEW_SCOPE_ALL') ||
                         permissions.includes('SUBMISSIONS_VIEW_SCOPE_ALL') ||
                         permissions.includes('MANAGE_SITES') ||
                         permissions.includes('MANAGE_ALL_SITES');
-                    const sitesManaged = Array.isArray(token.sitesManaged) ? token.sitesManaged : [];
-                    if (!hasGlobalScope && !sitesManaged.includes(siteId)) {
-                        warnings.push({ row: rowNum, warning: `Skipped: You do not manage site "${siteName || siteId}".` });
+                    if (!hasGlobalScope && (!siteId || !authz.sitesManaged.includes(siteId))) {
+                        warnings.push({ row: rowNum, warning: `Skipped: You do not manage site "${siteName || siteId || 'Unassigned'}".` });
                         continue;
                     }
                 }
@@ -8536,8 +9403,8 @@ exports.bulkImportEmployeesServer = secureOnCall({ timeoutSeconds: 300, memory: 
                 let targetDocId = submissionId;
                 const existingEmpSnap = await db.collection('employees').where('employeeId', '==', empId).limit(1).get();
                 if (overwriteMode === 'skip') {
-                    if (!existingEmpSnap.empty) {
-                        warnings.push({ row: rowNum, warning: `Skipped existing employee ID "${empId}".` });
+                    if (!existingEmpSnap.empty || usedEmpIds.has(empId)) {
+                        warnings.push({ row: rowNum, warning: `Skipped existing/duplicate employee ID "${empId}".` });
                         continue;
                     }
                 } else if (overwriteMode === 'overwrite' && !existingEmpSnap.empty) {
@@ -8545,16 +9412,19 @@ exports.bulkImportEmployeesServer = secureOnCall({ timeoutSeconds: 300, memory: 
                     employeeRecord.portalId = existingEmpSnap.docs[0].data().portalId || targetDocId;
                 }
 
+                usedEmpIds.add(empId);
+
                 const empRef = db.collection('employees').doc(targetDocId);
                 const subRef = db.collection('onboarding_submissions').doc(targetDocId);
 
                 batch.set(empRef, employeeRecord, { merge: overwriteMode === 'overwrite' });
                 batch.set(subRef, {
                     ...employeeRecord,
-                    status: 'Approved',
+                    formData: mergedFormData,
+                    status: isRelievedMode ? 'Relieved' : 'Approved',
                     submissionDate: nowIso,
                     approvedAt: nowIso,
-                    approvedBy: token.name || 'Bulk Import'
+                    approvedBy: authz.name || 'Bulk Import'
                 }, { merge: overwriteMode === 'overwrite' });
 
                 batchOps += 2;
@@ -8605,12 +9475,14 @@ exports.recordDailyStreakServer = secureOnCall({ timeoutSeconds: 30 }, async (re
         throw new functions.https.HttpsError('unauthenticated', 'Must be authenticated to record streak.');
     }
     const token = request.auth.token || {};
-    if (token.isDisabled === true) {
-        throw new functions.https.HttpsError('permission-denied', 'Account is disabled.');
+    if (token.isDisabled === true || token.firebase?.sign_in_provider === 'anonymous' || token.provider_id === 'anonymous') {
+        throw new functions.https.HttpsError('permission-denied', 'Account is disabled or unverified.');
     }
 
     const uid = request.auth.uid;
     const db = admin.firestore();
+    const isSuperAdmin = token.isSuperAdmin === true || SUPER_ADMIN_ROLE_IDS.has(token.roleId);
+    await assertPortalWritable(db, isSuperAdmin);
 
     // Determine target user document
     let targetDocId = uid;
@@ -8711,10 +9583,16 @@ exports.recordDailyStreakServer = secureOnCall({ timeoutSeconds: 30 }, async (re
             } else {
                 const data = streakSnap.data() || {};
                 const lastAttendance = data.lastAttendanceDate;
-                const currentPoints = data.points || 0;
+                const currentPoints = Number(data.points || 0) + existingUidPoints;
 
                 if (lastAttendance === today) {
-                    // Already awarded attendance points today
+                    // Already awarded attendance points today (still merge UID doc points if any)
+                    if (existingUidPoints > 0) {
+                        transaction.set(engagementRef, {
+                            points: currentPoints,
+                            lastUpdated: admin.firestore.FieldValue.serverTimestamp()
+                        }, { merge: true });
+                    }
                     streakResult = {
                         userId: targetDocId,
                         userName: data.userName || userName,
@@ -8783,10 +9661,16 @@ exports.recordDailyStreakServer = secureOnCall({ timeoutSeconds: 30 }, async (re
                 const data = streakSnap.data();
                 const lastVisit = data.lastVisitDate;
                 let newCount = data.streakCount || 0;
-                let currentPoints = data.points || 0;
+                let currentPoints = Number(data.points || 0) + existingUidPoints;
 
                 if (lastVisit === today) {
-                    // Already visited today — keep existing streak and points
+                    // Already visited today — keep existing streak and merge UID points if any
+                    if (existingUidPoints > 0) {
+                        transaction.set(engagementRef, {
+                            points: currentPoints,
+                            lastUpdated: admin.firestore.FieldValue.serverTimestamp()
+                        }, { merge: true });
+                    }
                     streakResult = {
                         userId: targetDocId,
                         userName: data.userName || userName,
@@ -8856,12 +9740,14 @@ exports.redeemRewardServer = secureOnCall({ timeoutSeconds: 30 }, async (request
         throw new functions.https.HttpsError('unauthenticated', 'Must be authenticated to redeem a reward.');
     }
     const token = request.auth.token || {};
-    if (token.isDisabled === true) {
-        throw new functions.https.HttpsError('permission-denied', 'Account is disabled.');
+    if (token.isDisabled === true || token.firebase?.sign_in_provider === 'anonymous' || token.provider_id === 'anonymous') {
+        throw new functions.https.HttpsError('permission-denied', 'Account is disabled or unverified.');
     }
 
     const uid = request.auth.uid;
     const db = admin.firestore();
+    const isSuperAdmin = token.isSuperAdmin === true || SUPER_ADMIN_ROLE_IDS.has(token.roleId);
+    await assertPortalWritable(db, isSuperAdmin);
 
     const { rewardTitle, pointsSpent } = request.data || {};
     const cost = Number(pointsSpent);
@@ -8939,9 +9825,9 @@ exports.redeemRewardServer = secureOnCall({ timeoutSeconds: 30 }, async (request
             uidSnap = await transaction.get(db.collection('user_engagement').doc(uid));
         }
 
-        let currentPoints = engagementSnap.exists ? (engagementSnap.data().points || 0) : 0;
-        if (!engagementSnap.exists && uidSnap && uidSnap.exists) {
-            currentPoints = uidSnap.data().points || 0;
+        let currentPoints = engagementSnap.exists ? Number(engagementSnap.data().points || 0) : 0;
+        if (targetDocId !== uid && uidSnap && uidSnap.exists) {
+            currentPoints += Number(uidSnap.data().points || 0);
         }
 
         if (currentPoints < verifiedCost) {
@@ -9026,29 +9912,41 @@ exports.sendNotificationServer = secureOnCall({ timeoutSeconds: 30 }, async (req
     }
 
     const uid = request.auth.uid;
-    const isSuperAdmin = token.isSuperAdmin === true || token.roleId === 'role-super-admin' || token.roleId === 'super-admin';
-    const isAdmin = isSuperAdmin || token.isAdmin === true || token.type === 'Staff' || !!token.roleId;
+    const db = admin.firestore();
+    const authz = await resolveStaffAuthz(db, uid, token, { allowEmployee: true });
+    const isSuperAdmin = authz.isSuperAdmin;
+    const isAdmin = authz.isActiveStaff;
 
     const trimmedTarget = targetUserId.trim();
-    const db = admin.firestore();
 
-    // 1. Check broadcast permissions
+    // 1. Check broadcast permissions (UDF-AUD-11 / UDF-AUD-238)
     const isBroadcast = trimmedTarget.startsWith('ROLE:') || trimmedTarget === 'all_admins' || trimmedTarget === 'admin';
 
     if (isBroadcast) {
-        if (!isAdmin && trimmedTarget.startsWith('ROLE:')) {
-            throw new functions.https.HttpsError('permission-denied', 'Only administrators can broadcast role-based notifications.');
+        if (!isAdmin) {
+            throw new functions.https.HttpsError('permission-denied', 'Only verified active administrators or staff can broadcast system notifications.');
         }
-        // Non-admins can message 'all_admins' or 'admin'
+        const targetRole = trimmedTarget.startsWith('ROLE:') ? trimmedTarget.slice(5).trim() : '';
+        if (targetRole && SUPER_ADMIN_ROLE_IDS.has(targetRole) && !isSuperAdmin) {
+            throw new functions.https.HttpsError('permission-denied', 'Only Super Administrators can broadcast notifications to Super Admin roles.');
+        }
     } else {
-        // Individual recipient check: Non-admins can send notifications addressed to themselves, an admin, or workflow approver
+        // Individual recipient check: Non-admins can send notifications to themselves or active non-restricted staff/supervisors
         const isSelf = (trimmedTarget === uid || trimmedTarget === token.employeeId || trimmedTarget === token.portalId);
         if (!isSelf && !isAdmin) {
             const [staffSnap, userSnap] = await Promise.all([
                 db.collection('staff_accounts').doc(trimmedTarget).get(),
                 db.collection('users').doc(trimmedTarget).get()
             ]);
-            if (!staffSnap.exists && !userSnap.exists) {
+            const targetDoc = staffSnap.exists ? staffSnap.data() : (userSnap.exists ? userSnap.data() : null);
+            const targetIsActiveStaff = Boolean(
+                targetDoc &&
+                targetDoc.isDisabled !== true &&
+                targetDoc.isActive !== false &&
+                targetDoc.type !== 'Employee' &&
+                !NON_ADMIN_ROLE_IDS.has(targetDoc.roleId)
+            );
+            if (!targetIsActiveStaff) {
                 throw new functions.https.HttpsError('permission-denied', 'Non-administrative users cannot send notifications to other employees.');
             }
         }
@@ -9096,9 +9994,12 @@ exports.completeBgvReviewServer = secureOnCall({ timeoutSeconds: 60 }, async (re
         throw new functions.https.HttpsError('unauthenticated', 'Must be authenticated to review BGV.');
     }
     const token = request.auth.token || {};
-    if (token.isDisabled === true) {
-        throw new functions.https.HttpsError('permission-denied', 'Account is disabled.');
-    }
+    const db = admin.firestore();
+    const authz = await resolveStaffAuthz(db, request.auth.uid, token, { includeSupervisorSites: true });
+    await assertPortalWritable(db, authz.isSuperAdmin);
+
+    const isSuperAdmin = authz.isSuperAdmin;
+    const permissions = authz.permissions;
 
     const {
         recordId,
@@ -9120,28 +10021,12 @@ exports.completeBgvReviewServer = secureOnCall({ timeoutSeconds: 60 }, async (re
         throw new functions.https.HttpsError('invalid-argument', 'action must be "APPROVE" or "REJECT".');
     }
 
-    const isSuperAdmin = token.isSuperAdmin === true || token.roleId === 'role-super-admin' || token.roleId === 'super-admin';
-    const permissions = Array.isArray(token.permissions) ? token.permissions : [];
-    let hasBgvPerm = isSuperAdmin ||
+    const hasBgvPerm = isSuperAdmin ||
         permissions.includes('BGV_APPROVE_REJECT') ||
         permissions.includes('BGV_MANAGE');
 
-    const db = admin.firestore();
     if (!hasBgvPerm) {
-        const saSnap = await db.collection('staff_accounts').doc(request.auth.uid).get();
-        const saData = saSnap.exists ? saSnap.data() : null;
-        if (!saData || saData.isDisabled === true || saData.isActive === false) {
-            throw new functions.https.HttpsError('permission-denied', 'Missing permission to approve or reject BGV.');
-        }
-        let allowed = saData.roleId === 'role-super-admin' || saData.roleId === 'super-admin';
-        if (!allowed && saData.roleId) {
-            const roleSnap = await db.collection('roles').doc(saData.roleId).get();
-            const rolePerms = (roleSnap.exists && Array.isArray(roleSnap.data().permissions)) ? roleSnap.data().permissions : [];
-            allowed = rolePerms.includes('BGV_APPROVE_REJECT') || rolePerms.includes('BGV_MANAGE');
-        }
-        if (!allowed) {
-            throw new functions.https.HttpsError('permission-denied', 'Missing permission to approve or reject BGV.');
-        }
+        throw new functions.https.HttpsError('permission-denied', 'Missing permission to approve or reject BGV.');
     }
 
     const bgvRef = db.collection('bgv_records').doc(recordId);
@@ -9158,22 +10043,21 @@ exports.completeBgvReviewServer = secureOnCall({ timeoutSeconds: 60 }, async (re
     }
     const empSnap = await resolveEmployeeDocAdmin(db, targetEmpId);
     const empData = empSnap && empSnap.exists ? empSnap.data() : {};
-    const empSiteId = empData.currentSiteId || bgvData.siteId || '';
+    const empSiteId = bgvData.siteId || empData.currentSiteId || empData.siteId || '';
 
-    // Multi-tenant site check for BGV (UDF13-06)
-    if (empSiteId && !isSuperAdmin) {
+    // Multi-tenant site check for BGV using verified Firestore sitesManaged & permissions (UDF13-06 / UDF-AUD-10)
+    if (!isSuperAdmin) {
         const hasGlobalScope = permissions.includes('BGV_VIEW_SCOPE_ALL') ||
             permissions.includes('EMPLOYEES_VIEW_SCOPE_ALL') ||
             permissions.includes('SUBMISSIONS_VIEW_SCOPE_ALL') ||
             permissions.includes('MANAGE_SITES') ||
             permissions.includes('MANAGE_ALL_SITES');
-        const sitesManaged = Array.isArray(token.sitesManaged) ? token.sitesManaged : [];
-        if (!hasGlobalScope && !sitesManaged.includes(empSiteId)) {
-            throw new functions.https.HttpsError('permission-denied', `You do not have management authority for site "${empSiteId}".`);
+        if (!hasGlobalScope && (!empSiteId || !authz.sitesManaged.includes(empSiteId))) {
+            throw new functions.https.HttpsError('permission-denied', `You do not have management authority for site "${empSiteId || 'Unassigned'}".`);
         }
     }
 
-    const approverName = token.name || token.email || 'Admin';
+    const approverName = authz.name || token.name || token.email || 'Admin';
     const nowIso = new Date().toISOString();
     const batch = db.batch();
 
@@ -9274,4 +10158,518 @@ exports.completeBgvReviewServer = secureOnCall({ timeoutSeconds: 60 }, async (re
         employeeId: targetEmpId,
         status: finalStatus
     };
+});
+
+/**
+ * updateEmployeeIdServer (UDF-AUD-103)
+ * Atomically updates an employee's Employee ID across onboarding_submissions, employees,
+ * linked HR collections, optional ID-prefixed Storage folders, and Firebase Auth custom claims.
+ */
+exports.updateEmployeeIdServer = secureOnCall({ timeoutSeconds: 120 }, async (request) => {
+    if (!request.auth) {
+        throw new functions.https.HttpsError('unauthenticated', 'Authentication required.');
+    }
+
+    const db = admin.firestore();
+    const uid = request.auth.uid;
+    const token = request.auth.token || {};
+    const authz = await resolveStaffAuthz(db, uid, token);
+    await assertPortalWritable(db, authz.isSuperAdmin);
+
+    const canEdit = authz.isSuperAdmin || (
+        authz.isActiveStaff && (
+            authz.permissions.includes('EMPLOYEES_EDIT') ||
+            authz.permissions.includes('SUBMISSIONS_EDIT')
+        )
+    );
+    if (!canEdit) {
+        throw new functions.https.HttpsError('permission-denied', 'Missing permission to update Employee IDs.');
+    }
+
+    const { submissionId, oldId, newId } = request.data || {};
+    const cleanSubId = String(submissionId || '').trim();
+    const cleanOldIdInput = String(oldId || '').trim().toUpperCase();
+    const cleanNewId = String(newId || '').trim().toUpperCase();
+    if (!cleanSubId || !cleanNewId || cleanNewId.length < 3) {
+        throw new functions.https.HttpsError('invalid-argument', 'Valid submissionId and newId are required.');
+    }
+
+    // Enforce global uniqueness across employees and onboarding_submissions (excluding target records)
+    const [existingEmpSnap, existingSubSnap] = await Promise.all([
+        db.collection('employees').where('employeeId', '==', cleanNewId).limit(5).get(),
+        db.collection('onboarding_submissions').where('employeeId', '==', cleanNewId).limit(5).get()
+    ]);
+
+    const subSnap = await resolveSubmissionDocAdmin(db, cleanSubId, cleanSubId);
+    const empSnap = (await resolveEmployeeDocAdmin(db, cleanSubId)) || (cleanOldIdInput ? await resolveEmployeeDocAdmin(db, cleanOldIdInput) : null);
+
+    if ((!subSnap || !subSnap.exists) && (!empSnap || !empSnap.exists)) {
+        throw new functions.https.HttpsError('not-found', `Record "${cleanSubId}" not found.`);
+    }
+
+    const subData = subSnap?.exists ? (subSnap.data() || {}) : {};
+    const empData = empSnap?.exists ? (empSnap.data() || {}) : {};
+
+    // Site authorization check for non-global staff
+    if (!authz.isSuperAdmin) {
+        const hasGlobalScope =
+            authz.permissions.includes('EMPLOYEES_VIEW_SCOPE_ALL') ||
+            authz.permissions.includes('SUBMISSIONS_VIEW_SCOPE_ALL') ||
+            authz.permissions.includes('MANAGE_ALL_SITES') ||
+            authz.permissions.includes('MANAGE_SITES');
+        const targetSites = Array.from(new Set([
+            empData.currentSiteId,
+            empData.siteId,
+            subData.siteId,
+            ...(Array.isArray(empData.assignedSiteIds) ? empData.assignedSiteIds : [])
+        ].filter(Boolean)));
+        if (!hasGlobalScope && !targetSites.some(s => authz.sitesManaged.includes(s))) {
+            throw new functions.https.HttpsError('permission-denied', 'You are not authorized for this employee site.');
+        }
+    }
+
+    const empConflict = existingEmpSnap.docs.some(d => d.id !== empSnap?.id && d.id !== cleanSubId);
+    const subConflict = existingSubSnap.docs.some(d => d.id !== subSnap?.id && d.id !== cleanSubId);
+    if (empConflict || subConflict) {
+        throw new functions.https.HttpsError('already-exists', `Employee ID "${cleanNewId}" is already taken.`);
+    }
+
+    const effectiveOldId = String(cleanOldIdInput || empData.employeeId || subData.employeeId || '').trim().toUpperCase();
+    const nowIso = new Date().toISOString();
+
+    const rewriteIdPathsDeep = (val, oldPref, newPref) => {
+        if (!oldPref || oldPref === newPref || !val) return val;
+        if (typeof val === 'string') {
+            return val.startsWith(oldPref) ? val.replace(oldPref, newPref) : val;
+        }
+        if (Array.isArray(val)) return val.map(v => rewriteIdPathsDeep(v, oldPref, newPref));
+        if (typeof val === 'object') {
+            const out = {};
+            for (const [k, v] of Object.entries(val)) {
+                out[k] = rewriteIdPathsDeep(v, oldPref, newPref);
+            }
+            return out;
+        }
+        return val;
+    };
+
+    let oldStoragePrefix = '';
+    let newStoragePrefix = '';
+    if (effectiveOldId && effectiveOldId !== cleanNewId && effectiveOldId !== cleanSubId && effectiveOldId !== empSnap?.id) {
+        oldStoragePrefix = `employees/${effectiveOldId}/`;
+        newStoragePrefix = `employees/${cleanNewId}/`;
+        try {
+            const bucket = admin.storage().bucket();
+            const [files] = await bucket.getFiles({ prefix: oldStoragePrefix });
+            for (const f of files) {
+                const dest = f.name.replace(oldStoragePrefix, newStoragePrefix);
+                await f.copy(dest).catch(() => {});
+            }
+        } catch (storageErr) {
+            console.warn('[updateEmployeeIdServer] Storage migration warning:', storageErr.message);
+        }
+    }
+
+    const updateDriveFolder = (folderName) => {
+        if (!folderName || typeof folderName !== 'string') return folderName;
+        if (effectiveOldId && folderName.startsWith(`${effectiveOldId} - `)) {
+            return `${cleanNewId} - ${folderName.slice(effectiveOldId.length + 3)}`;
+        }
+        return folderName;
+    };
+
+    const ops = [];
+    if (subSnap && subSnap.exists) {
+        const subUpdates = {
+            employeeId: cleanNewId,
+            updatedAt: nowIso
+        };
+        if (subData.driveFolderName) subUpdates.driveFolderName = updateDriveFolder(subData.driveFolderName);
+        if (oldStoragePrefix && subData.formData) subUpdates.formData = rewriteIdPathsDeep(subData.formData, oldStoragePrefix, newStoragePrefix);
+        if (oldStoragePrefix && subData.data) subUpdates.data = rewriteIdPathsDeep(subData.data, oldStoragePrefix, newStoragePrefix);
+        ops.push({ ref: subSnap.ref, data: subUpdates });
+    }
+
+    if (empSnap && empSnap.exists) {
+        const empUpdates = {
+            employeeId: cleanNewId,
+            updatedAt: nowIso
+        };
+        if (empData.driveFolderName) empUpdates.driveFolderName = updateDriveFolder(empData.driveFolderName);
+        if (oldStoragePrefix && empData.profileData) empUpdates.profileData = rewriteIdPathsDeep(empData.profileData, oldStoragePrefix, newStoragePrefix);
+        if (oldStoragePrefix && empData.data) empUpdates.data = rewriteIdPathsDeep(empData.data, oldStoragePrefix, newStoragePrefix);
+        ops.push({ ref: empSnap.ref, data: empUpdates });
+    }
+
+    if (effectiveOldId && effectiveOldId !== cleanNewId) {
+        const linkedQueries = [
+            { col: 'leave_requests', field: 'employeeId' },
+            { col: 'leave_balances', field: 'employeeId' },
+            { col: 'resignations', field: 'employeeId' },
+            { col: 'account_updates', field: 'employeeId' },
+            { col: 'bgv_records', field: 'employeeId' },
+            { col: 'disciplinary_actions', field: 'employeeId' },
+            { col: 'attendance', field: 'employeeId' },
+            { col: 'correction_requests', field: 'targetId' },
+            { col: 'notifications', field: 'targetUserId' },
+            { col: 'legacy_employee_imports', field: 'finalEmployeeId' }
+        ];
+        const snaps = await Promise.all(
+            linkedQueries.map(({ col, field }) => db.collection(col).where(field, '==', effectiveOldId).get())
+        );
+        snaps.forEach((snap, idx) => {
+            const { field } = linkedQueries[idx];
+            snap.forEach(docSnap => {
+                ops.push({ ref: docSnap.ref, data: { [field]: cleanNewId, updatedAt: nowIso } });
+            });
+        });
+    }
+
+    // Commit in safe chunks <= 450 operations
+    for (let i = 0; i < ops.length; i += 450) {
+        const b = db.batch();
+        ops.slice(i, i + 450).forEach(op => b.update(op.ref, op.data));
+        await b.commit();
+    }
+
+    // Update Auth custom claims for linked Auth UIDs
+    const linkedUids = Array.from(new Set([
+        empData.linkedUid,
+        empData.uid,
+        empData.googleUid,
+        subData.linkedUid,
+        subData.uid,
+        subData.googleUid
+    ].filter(Boolean)));
+    for (const targetUid of linkedUids) {
+        try {
+            const u = await admin.auth().getUser(targetUid);
+            const claims = { ...(u.customClaims || {}), employeeId: cleanNewId };
+            await admin.auth().setCustomUserClaims(targetUid, claims);
+        } catch (claimErr) {
+            console.warn(`[updateEmployeeIdServer] Claim sync warning for ${targetUid}:`, claimErr.message);
+        }
+    }
+
+    await db.collection('audit_logs').add({
+        action: 'UPDATE',
+        actionType: 'UPDATE',
+        category: 'EMPLOYEES',
+        targetModule: 'EMPLOYEES',
+        targetId: cleanSubId,
+        actorId: uid,
+        actorEmail: token.email || 'Admin',
+        actorName: authz.name || token.name || 'Admin',
+        details: `Updated Employee ID from ${effectiveOldId || 'Unassigned'} to ${cleanNewId} (Submission: ${cleanSubId}, Linked records updated: ${ops.length})`,
+        timestamp: admin.firestore.FieldValue.serverTimestamp()
+    }).catch(() => {});
+
+    return {
+        success: true,
+        submissionId: cleanSubId,
+        oldId: effectiveOldId,
+        newId: cleanNewId,
+        updatedRecords: ops.length
+    };
+});
+
+/**
+ * updateStaffUserServer (UDF-AUD-127, UDF-AUD-292, UDF-AUD-293)
+ * Atomically updates allowlisted staff profile fields, synchronizes Firebase Auth email/displayName
+ * when edited, and atomically updates settings/sites supervisor assignments in a single transaction.
+ */
+exports.updateStaffUserServer = secureOnCall({ timeoutSeconds: 60 }, async (request) => {
+    if (!request.auth) {
+        throw new functions.https.HttpsError('unauthenticated', 'Must be authenticated.');
+    }
+
+    const db = admin.firestore();
+    const callerUid = request.auth.uid;
+    const callerToken = request.auth.token || {};
+    const callerAuthz = await resolveStaffAuthz(db, callerUid, callerToken);
+    await assertPortalWritable(db, true);
+
+    if (!callerAuthz.isSuperAdmin) {
+        throw new functions.https.HttpsError('permission-denied', 'Only active SuperAdmins can update staff accounts.');
+    }
+
+    const {
+        uid,
+        name,
+        email,
+        username,
+        roleId,
+        sitesManaged,
+        allowedPrefillFieldIds
+    } = request.data || {};
+
+    const cleanUid = String(uid || '').trim();
+    const cleanName = String(name || '').trim();
+    const cleanEmail = String(email || '').trim().toLowerCase();
+    const cleanUsername = String(username || '').trim();
+    const cleanRoleId = String(roleId || '').trim();
+    if (!cleanUid || !cleanName || !cleanEmail || !cleanUsername || !cleanRoleId) {
+        throw new functions.https.HttpsError('invalid-argument', 'uid, name, email, username, and roleId are required.');
+    }
+    if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(cleanEmail)) {
+        throw new functions.https.HttpsError('invalid-argument', 'Invalid email format.');
+    }
+
+    const staffRef = db.collection('staff_accounts').doc(cleanUid);
+    const legacyUserRef = db.collection('users').doc(cleanUid);
+    const [staffSnap, legacyUserSnap] = await Promise.all([staffRef.get(), legacyUserRef.get()]);
+    if (!staffSnap.exists && !legacyUserSnap.exists) {
+        throw new functions.https.HttpsError('not-found', `Staff account "${cleanUid}" not found.`);
+    }
+
+    const currentData = (staffSnap.exists ? staffSnap.data() : legacyUserSnap.data()) || {};
+    if (cleanUid !== callerUid && SUPER_ADMIN_ROLE_IDS.has(currentData.roleId)) {
+        throw new functions.https.HttpsError('permission-denied', 'Cannot modify another SuperAdmin account.');
+    }
+    if (cleanUid === callerUid && !SUPER_ADMIN_ROLE_IDS.has(cleanRoleId)) {
+        throw new functions.https.HttpsError('permission-denied', 'Cannot demote your own SuperAdmin role.');
+    }
+
+    const lowerUsername = cleanUsername.toLowerCase();
+    const currentEmail = String(currentData.email || '').trim().toLowerCase();
+    const currentUsernameLower = String(currentData.usernameLower || currentData.username || '').trim().toLowerCase();
+
+    // Check username uniqueness if changed
+    if (lowerUsername !== currentUsernameLower) {
+        const [uSnap1, uSnap2] = await Promise.all([
+            db.collection('staff_accounts').where('usernameLower', '==', lowerUsername).limit(5).get(),
+            db.collection('staff_accounts').where('username', 'in', [cleanUsername, lowerUsername]).limit(5).get()
+        ]);
+        const conflict = [...uSnap1.docs, ...uSnap2.docs].some(d => d.id !== cleanUid);
+        if (conflict) {
+            throw new functions.https.HttpsError('already-exists', `Username "${cleanUsername}" is already taken.`);
+        }
+    }
+
+    // Check email uniqueness and sync Firebase Auth if email changed
+    let emailChanged = false;
+    if (cleanEmail !== currentEmail) {
+        emailChanged = true;
+        const [staffEmailSnap, empEmailSnap, empGoogleSnap] = await Promise.all([
+            db.collection('staff_accounts').where('email', '==', cleanEmail).limit(5).get(),
+            db.collection('employees').where('email', '==', cleanEmail).limit(5).get(),
+            db.collection('employees').where('linkedGoogleEmail', '==', cleanEmail).limit(5).get()
+        ]);
+        if (staffEmailSnap.docs.some(d => d.id !== cleanUid) || !empEmailSnap.empty || !empGoogleSnap.empty) {
+            throw new functions.https.HttpsError('already-exists', `Email "${cleanEmail}" is already in use by another account.`);
+        }
+    }
+
+    try {
+        const authUser = await admin.auth().getUser(cleanUid);
+        const authUpdates = {};
+        if ((authUser.email || '').toLowerCase() !== cleanEmail) {
+            authUpdates.email = cleanEmail;
+        }
+        if ((authUser.displayName || '') !== cleanName) {
+            authUpdates.displayName = cleanName;
+        }
+        if (Object.keys(authUpdates).length > 0) {
+            await admin.auth().updateUser(cleanUid, authUpdates);
+        }
+    } catch (authErr) {
+        if (authErr.code === 'auth/email-already-exists') {
+            throw new functions.https.HttpsError('already-exists', `Email "${cleanEmail}" already exists in Authentication.`);
+        }
+        if (authErr.code !== 'auth/user-not-found') {
+            throw new functions.https.HttpsError('internal', authErr.message || 'Failed to update Firebase Auth user.');
+        }
+    }
+
+    const cleanSites = Array.isArray(sitesManaged) ? Array.from(new Set(sitesManaged.filter(Boolean).map(String))) : [];
+    const cleanPrefill = Array.isArray(allowedPrefillFieldIds) ? Array.from(new Set(allowedPrefillFieldIds.filter(Boolean).map(String))) : [];
+    const roleChanged = currentData.roleId !== cleanRoleId;
+    const nowIso = new Date().toISOString();
+
+    const allowlistedUpdates = {
+        name: cleanName,
+        email: cleanEmail,
+        username: cleanUsername,
+        usernameLower: lowerUsername,
+        roleId: cleanRoleId,
+        sitesManaged: cleanSites,
+        allowedPrefillFieldIds: cleanPrefill,
+        updatedAt: nowIso,
+        updatedBy: callerUid
+    };
+
+    // Atomic Firestore transaction across staff_accounts (+ users if exists) and settings/sites
+    let resultingSites = null;
+    await db.runTransaction(async (tx) => {
+        const sitesRef = db.collection('settings').doc('sites');
+        const sitesSnap = await tx.get(sitesRef);
+
+        const activeStaffSnap = await db.collection('staff_accounts').select().get();
+        const validStaffIds = new Set(activeStaffSnap.docs.map(d => d.id));
+        validStaffIds.add(cleanUid);
+
+        tx.set(staffRef, allowlistedUpdates, { merge: true });
+        if (legacyUserSnap.exists) {
+            tx.set(legacyUserRef, allowlistedUpdates, { merge: true });
+        }
+
+        if (sitesSnap.exists) {
+            const currentSites = Array.isArray(sitesSnap.data().sites) ? sitesSnap.data().sites : [];
+            let modified = false;
+            const assignedSet = new Set(cleanSites);
+
+            const updatedSites = currentSites.map((s) => {
+                if (!s || !s.id) return s;
+                const isAssigned = assignedSet.has(s.id);
+                let sSupervisorIds = (Array.isArray(s.supervisorIds) ? [...s.supervisorIds] : (s.supervisorId ? [s.supervisorId] : []))
+                    .filter(id => id && validStaffIds.has(id));
+                let currentSupervisorId = (s.supervisorId && validStaffIds.has(s.supervisorId)) ? s.supervisorId : '';
+                if (currentSupervisorId !== (s.supervisorId || '')) {
+                    modified = true;
+                }
+
+                if (isAssigned) {
+                    if (!sSupervisorIds.includes(cleanUid)) {
+                        sSupervisorIds.push(cleanUid);
+                        modified = true;
+                    }
+                    if (!currentSupervisorId) {
+                        currentSupervisorId = cleanUid;
+                        modified = true;
+                    }
+                } else {
+                    if (sSupervisorIds.includes(cleanUid)) {
+                        sSupervisorIds = sSupervisorIds.filter(id => id !== cleanUid);
+                        modified = true;
+                    }
+                    if (currentSupervisorId === cleanUid) {
+                        currentSupervisorId = sSupervisorIds[0] || '';
+                        modified = true;
+                    }
+                }
+
+                return {
+                    ...s,
+                    supervisorId: currentSupervisorId || sSupervisorIds[0] || '',
+                    supervisorIds: sSupervisorIds
+                };
+            });
+
+            if (modified) {
+                tx.update(sitesRef, { sites: updatedSites });
+                resultingSites = updatedSites;
+            }
+        }
+    });
+
+    if (emailChanged || roleChanged) {
+        await admin.auth().revokeRefreshTokens(cleanUid).catch(() => {});
+    }
+
+    await db.collection('audit_logs').add({
+        action: 'UPDATE',
+        actionType: 'UPDATE',
+        category: 'STAFF',
+        targetModule: 'STAFF',
+        targetId: cleanUid,
+        actorId: callerUid,
+        actorEmail: callerToken.email || 'Admin',
+        actorName: callerAuthz.name || callerToken.name || 'Admin',
+        details: `Updated staff account ${cleanName} (${cleanUsername})${emailChanged ? ` and synced Auth email to ${cleanEmail}` : ''}. Assigned sites: ${cleanSites.length}`,
+        timestamp: admin.firestore.FieldValue.serverTimestamp()
+    }).catch(() => {});
+
+    return {
+        success: true,
+        uid: cleanUid,
+        emailChanged,
+        updatedSites: resultingSites
+    };
+});
+
+/**
+ * getEngagementLeaderboardServer (UDF-AUD-113)
+ * Returns top 10 active employees by engagement points for authenticated dashboard display,
+ * exposing only non-sensitive display names, points, streakCount, and isCurrentUser flag.
+ */
+exports.getEngagementLeaderboardServer = secureOnCall(async (request) => {
+    if (!request.auth) {
+        throw new functions.https.HttpsError('unauthenticated', 'Must be authenticated to view leaderboard.');
+    }
+    const token = request.auth.token || {};
+    if (token.isDisabled === true || token.firebase?.sign_in_provider === 'anonymous' || token.provider_id === 'anonymous') {
+        throw new functions.https.HttpsError('permission-denied', 'Active employee or staff session required.');
+    }
+
+    const db = admin.firestore();
+    const callerUid = request.auth.uid;
+    const callerPortalId = String(token.portalId || token.employeeId || '').trim();
+    const topSnap = await db.collection('user_engagement').orderBy('points', 'desc').limit(10).get();
+
+    const rows = topSnap.docs.map((docSnap) => {
+        const d = docSnap.data() || {};
+        const rawName = String(d.userName || 'Employee').trim();
+        const isCurrentUser = docSnap.id === callerUid || (callerPortalId !== '' && docSnap.id === callerPortalId);
+        return {
+            name: rawName === 'N/A' || !rawName ? 'UDF Personnel' : rawName,
+            site: 'Verified Personnel',
+            points: Number(d.points || 0),
+            streakCount: Number(d.streakCount || 0),
+            isCurrentUser
+        };
+    });
+
+    return { leaderboard: rows };
+});
+
+/**
+ * submitContactInquiryServer (UDF-AUD-316)
+ * IP rate-limited server endpoint for public Contact Us & B2B Proposal submissions.
+ */
+exports.submitContactInquiryServer = secureOnCall(async (request) => {
+    const db = admin.firestore();
+    await assertPortalWritable(db, false);
+    const cleanIp = resolveClientIp(request);
+
+    const rl = await checkDistributedRateLimit(db, `contact_${cleanIp}`, 5, 15 * 60 * 1000);
+    if (!rl.allowed) {
+        throw new functions.https.HttpsError('resource-exhausted', 'Too many inquiry submissions from your network. Please wait a few minutes or call us directly.');
+    }
+
+    const { name, email, phone, subject, message, honeypot } = request.data || {};
+    if (honeypot && String(honeypot).trim() !== '') {
+        return { success: true, ignored: true };
+    }
+
+    const trimmedName = String(name || '').trim();
+    const trimmedEmail = String(email || '').trim();
+    const trimmedPhone = String(phone || '').trim();
+    const trimmedSubject = String(subject || 'General Inquiry').trim().slice(0, 150);
+    const trimmedMessage = String(message || '').trim();
+
+    if (trimmedName.length < 2 || trimmedName.length > 100) {
+        throw new functions.https.HttpsError('invalid-argument', 'Name must be between 2 and 100 characters.');
+    }
+    if (trimmedEmail && (trimmedEmail.length < 5 || trimmedEmail.length > 120 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail))) {
+        throw new functions.https.HttpsError('invalid-argument', 'Please provide a valid email address.');
+    }
+    if (trimmedPhone.length < 10 || trimmedPhone.length > 25) {
+        throw new functions.https.HttpsError('invalid-argument', 'Please provide a valid phone number.');
+    }
+    if (trimmedMessage.length < 5 || trimmedMessage.length > 3000) {
+        throw new functions.https.HttpsError('invalid-argument', 'Message must be between 5 and 3000 characters.');
+    }
+
+    const docRef = await db.collection('contact_messages').add({
+        name: trimmedName,
+        email: trimmedEmail,
+        phone: trimmedPhone,
+        subject: trimmedSubject || 'General Inquiry',
+        message: trimmedMessage,
+        honeypot: '',
+        status: 'new',
+        timestamp: admin.firestore.FieldValue.serverTimestamp()
+    });
+
+    return { success: true, id: docRef.id };
 });

@@ -2,13 +2,24 @@ import React, { useState, useEffect } from 'react';
 import { useNavigate } from 'react-router-dom';
 import { ShieldCheck, X } from 'lucide-react';
 
+export const getCookieConsentStatus = (): 'accepted' | 'declined' | null => {
+    try {
+        const val = localStorage.getItem('cookieConsent');
+        return val === 'accepted' || val === 'declined' ? val : null;
+    } catch {
+        return null;
+    }
+};
+
+export const hasAcceptedCookies = (): boolean => getCookieConsentStatus() === 'accepted';
+
 const CookieConsent: React.FC = () => {
     const navigate = useNavigate();
     const [isVisible, setIsVisible] = useState(false);
 
     useEffect(() => {
         // Check if consent has already been given or declined
-        const consent = localStorage.getItem('cookieConsent');
+        const consent = getCookieConsentStatus();
         if (!consent) {
             // Show banner after a slight delay for better UX
             const timer = setTimeout(() => {

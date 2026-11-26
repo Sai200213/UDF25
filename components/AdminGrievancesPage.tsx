@@ -68,12 +68,12 @@ const AdminGrievancesPage: React.FC<AdminGrievancesPageProps> = ({
     };
 
     const canViewGrievances = isSuperAdmin || hasPermission(Permission.GRIEVANCES_VIEW);
-    const hasGrievanceScopeAll = isSuperAdmin || hasPermission(Permission.GRIEVANCES_VIEW_SCOPE_ALL);
+    const hasGrievanceScopeAll = isSuperAdmin || hasPermission(Permission.GRIEVANCES_VIEW_SCOPE_ALL) || hasPermission(Permission.EMPLOYEES_VIEW_SCOPE_ALL);
     const canResolveGrievances = isSuperAdmin || hasPermission(Permission.GRIEVANCES_RESOLVE);
     const canDeleteGrievances = isSuperAdmin || hasPermission(Permission.GRIEVANCES_DELETE);
     const canViewRewards = isSuperAdmin || hasPermission(Permission.REWARDS_VIEW) || hasPermission(Permission.REWARDS_MANAGE);
     const canManageRewards = isSuperAdmin || hasPermission(Permission.REWARDS_MANAGE);
-    const canViewInquiries = isSuperAdmin || hasPermission(Permission.MANAGE_SYSTEM) || hasPermission(Permission.GRIEVANCES_VIEW);
+    const canViewInquiries = isSuperAdmin || hasPermission(Permission.MANAGE_SYSTEM);
 
     const [activeTab, setActiveTab] = useState<'grievances' | 'rewards' | 'inquiries'>(() => {
         if (canViewGrievances) return 'grievances';
@@ -112,41 +112,47 @@ const AdminGrievancesPage: React.FC<AdminGrievancesPageProps> = ({
     const [targetInquiryStatus, setTargetInquiryStatus] = useState<'new' | 'contacted' | 'closed'>('contacted');
     const [isSavingInquiry, setIsSavingInquiry] = useState(false);
 
-    // Realtime Subscriptions
+    // Lazy active-tab subscriptions with pagination limit (UDF-AUD-89, UDF-AUD-275)
+    const [complaintLimit, setComplaintLimit] = useState(50);
+    const [rewardLimit, setRewardLimit] = useState(50);
+    const [inquiryLimit, setInquiryLimit] = useState(50);
+
     useEffect(() => {
+        const scopedSites = hasGrievanceScopeAll ? undefined : (allowedSiteIds || []);
         let unsubscribeComplaints = () => {};
-        if (canViewGrievances) {
+        let unsubscribeRewards = () => {};
+        let unsubscribeInquiries = () => {};
+
+        if (activeTab === 'grievances' && canViewGrievances) {
             setLoadingComplaints(true);
             unsubscribeComplaints = subscribeToComplaints((items) => {
                 setComplaints(items);
                 setLoadingComplaints(false);
-            });
+            }, scopedSites, complaintLimit);
         } else {
-            setComplaints([]);
+            if (!canViewGrievances) setComplaints([]);
             setLoadingComplaints(false);
         }
 
-        let unsubscribeRewards = () => {};
-        if (canViewRewards) {
+        if (activeTab === 'rewards' && canViewRewards) {
             setLoadingRewards(true);
             unsubscribeRewards = subscribeToRewardRedemptions((items) => {
                 setRedemptions(items);
                 setLoadingRewards(false);
-            });
+            }, scopedSites, rewardLimit);
         } else {
-            setRedemptions([]);
+            if (!canViewRewards) setRedemptions([]);
             setLoadingRewards(false);
         }
 
-        let unsubscribeInquiries = () => {};
-        if (canViewInquiries) {
+        if (activeTab === 'inquiries' && canViewInquiries) {
             setLoadingInquiries(true);
             unsubscribeInquiries = subscribeToContactInquiries((items) => {
                 setInquiries(items);
                 setLoadingInquiries(false);
-            });
+            }, inquiryLimit);
         } else {
-            setInquiries([]);
+            if (!canViewInquiries) setInquiries([]);
             setLoadingInquiries(false);
         }
 
@@ -155,7 +161,7 @@ const AdminGrievancesPage: React.FC<AdminGrievancesPageProps> = ({
             unsubscribeRewards();
             unsubscribeInquiries();
         };
-    }, [canViewGrievances, canViewRewards, canViewInquiries]);
+    }, [activeTab, canViewGrievances, canViewRewards, canViewInquiries, hasGrievanceScopeAll, allowedSiteIds, complaintLimit, rewardLimit, inquiryLimit]);
 
     // Helper: format timestamp
     const formatTime = (ts: any) => {
@@ -191,8 +197,8 @@ const AdminGrievancesPage: React.FC<AdminGrievancesPageProps> = ({
     const filteredRewards = useMemo(() => {
         if (!canViewRewards) return [];
         return redemptions.filter(r => {
-            // Site Scope Check (UDF-AUD-275, UDF-AUD-447)
-            if (!isSuperAdmin) {
+            // Strict Site Scope Check failing closed when siteId or allowedSiteIds is missing (UDF-AUD-89, UDF-AUD-275)
+            if (!hasGrievanceScopeAll) {
                 if (!allowedSiteIds || allowedSiteIds.length === 0 || !(r as any).siteId || !allowedSiteIds.includes((r as any).siteId)) return false;
             }
             const matchesSearch = 
@@ -202,7 +208,7 @@ const AdminGrievancesPage: React.FC<AdminGrievancesPageProps> = ({
             const matchesStatus = rewardFilterStatus === 'all' || r.status === rewardFilterStatus;
             return matchesSearch && matchesStatus;
         });
-    }, [redemptions, rewardSearch, rewardFilterStatus, canViewRewards, isSuperAdmin, allowedSiteIds]);
+    }, [redemptions, rewardSearch, rewardFilterStatus, canViewRewards, hasGrievanceScopeAll, allowedSiteIds]);
 
     // Grievance KPI Stats (Site-Scoped, UDF-AUD-59)
     const grievanceStats = useMemo(() => {
@@ -636,6 +642,17 @@ const AdminGrievancesPage: React.FC<AdminGrievancesPageProps> = ({
                                         ))}
                                     </tbody>
                                 </table>
+                                {complaints.length >= complaintLimit && (
+                                    <div className="p-3 bg-gray-50 border-t border-gray-200 flex justify-center">
+                                        <Button
+                                            variant="outline"
+                                            size="sm"
+                                            onClick={() => setComplaintLimit(prev => prev + 50)}
+                                        >
+                                            Load More Complaints
+                                        </Button>
+                                    </div>
+                                )}
                             </div>
                         )}
                     </div>
@@ -774,6 +791,17 @@ const AdminGrievancesPage: React.FC<AdminGrievancesPageProps> = ({
                                         ))}
                                     </tbody>
                                 </table>
+                                {redemptions.length >= rewardLimit && (
+                                    <div className="p-3 bg-gray-50 border-t border-gray-200 flex justify-center">
+                                        <Button
+                                            variant="outline"
+                                            size="sm"
+                                            onClick={() => setRewardLimit(prev => prev + 50)}
+                                        >
+                                            Load More Redemptions
+                                        </Button>
+                                    </div>
+                                )}
                             </div>
                         )}
                     </div>
@@ -976,6 +1004,17 @@ const AdminGrievancesPage: React.FC<AdminGrievancesPageProps> = ({
                                         ))}
                                     </tbody>
                                 </table>
+                                {inquiries.length >= inquiryLimit && (
+                                    <div className="p-3 bg-gray-50 border-t border-gray-200 flex justify-center">
+                                        <Button
+                                            variant="outline"
+                                            size="sm"
+                                            onClick={() => setInquiryLimit(prev => prev + 50)}
+                                        >
+                                            Load More Inquiries
+                                        </Button>
+                                    </div>
+                                )}
                             </div>
                         )}
                     </div>

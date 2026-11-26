@@ -1,4 +1,4 @@
-import { ref, uploadBytes, uploadBytesResumable, getDownloadURL, UploadTask, listAll, deleteObject, getMetadata, getBlob } from 'firebase/storage';
+import { ref, listAll, getMetadata } from 'firebase/storage';
 import { httpsCallable } from 'firebase/functions';
 import { storage, functions, auth, ensureAuthenticated } from '../firebase/config';
 
@@ -88,11 +88,17 @@ export const autoCompressFile = async (file: File, options?: FileCompressionOpti
  * The Cloud Function validates ownership and returns a signed URL.
  * The file is then PUT to that URL directly — no storage rules involved.
  */
+export interface CorrectionUploadAuth {
+    correctionToken?: string;
+    correctionSessionToken?: string;
+}
+
 export const uploadViaSignedUrl = async (
     context: 'onboarding' | 'employee' | 'admin' | 'profile',
     storagePath: string,
     file: File,
-    onProgress?: (percent: number) => void
+    onProgress?: (percent: number) => void,
+    correctionAuth?: CorrectionUploadAuth
 ): Promise<string> => {
     // Ensure caller is authenticated (anonymous or permanent) so request.auth is populated in Cloud Function
     let user = auth.currentUser;
@@ -101,7 +107,7 @@ export const uploadViaSignedUrl = async (
     }
 
     const getUploadUrlFn = httpsCallable<
-        { context: string; storagePath: string; contentType: string; fileSize: number },
+        { context: string; storagePath: string; contentType: string; fileSize: number; correctionToken?: string; correctionSessionToken?: string },
         { success: boolean; uploadUrl: string; storagePath: string }
     >(functions, 'getUploadUrl');
 
@@ -110,6 +116,8 @@ export const uploadViaSignedUrl = async (
         storagePath,
         contentType: file.type || 'application/octet-stream',
         fileSize: file.size,
+        ...(correctionAuth?.correctionToken ? { correctionToken: correctionAuth.correctionToken } : {}),
+        ...(correctionAuth?.correctionSessionToken ? { correctionSessionToken: correctionAuth.correctionSessionToken } : {}),
     });
 
     if (!result.data?.success || !result.data?.uploadUrl) {
@@ -228,7 +236,7 @@ export const getSecureURL = async (storagePath: string | any): Promise<string> =
         return cached;
     }
 
-    // Primary: Cloud Function getSecureDocumentURL (bypasses storage.rules deny-all)
+    // Primary: Cloud Function getSecureDocumentURL (bypasses storage.rules deny-all — UDF-AUD-256)
     try {
         const getSecureDocFn = httpsCallable<{ storagePath: string }, { success: boolean; url: string }>(functions, 'getSecureDocumentURL');
         const result = await getSecureDocFn({ storagePath: resolvedPath });
@@ -237,34 +245,29 @@ export const getSecureURL = async (storagePath: string | any): Promise<string> =
             return result.data.url;
         }
     } catch (cfError: any) {
-        // Fall back to client getBlob if Cloud Function is unavailable
-    }
-
-    // Direct client-side getBlob fallback (if rules allow or admin)
-    try {
-        await ensureAuthenticated();
-        const blob = await getBlob(ref(storage, resolvedPath));
-        return URL.createObjectURL(blob);
-    } catch (error: any) {
-        // If file was not found under employees/ path, try resolving via onboarding/ path
-        if (error?.code === 'storage/object-not-found' && resolvedPath.startsWith('employees/')) {
+        // If file was relocated from employees/{id}/joining/... to onboarding/{id}/..., try signed URL for fallback path
+        if (resolvedPath.startsWith('employees/')) {
             const parts = resolvedPath.split('/');
             const joiningIdx = parts.indexOf('joining');
             if (joiningIdx !== -1 && joiningIdx < parts.length - 1) {
                 const subPath = parts.slice(joiningIdx + 1).join('/');
+                const fallbackPath = `onboarding/${parts[1]}/${subPath}`;
                 try {
-                    const fallbackPath = `onboarding/${parts[1]}/${subPath}`;
-                    const blobFallback = await getBlob(ref(storage, fallbackPath));
-                    return URL.createObjectURL(blobFallback);
-                } catch (e2) {
-                    // continue
+                    const fallbackFn = httpsCallable<{ storagePath: string }, { success: boolean; url: string }>(functions, 'getSecureDocumentURL');
+                    const fallbackRes = await fallbackFn({ storagePath: fallbackPath });
+                    if (fallbackRes.data?.success && fallbackRes.data?.url) {
+                        setCachedSignedUrl(resolvedPath, fallbackRes.data.url);
+                        return fallbackRes.data.url;
+                    }
+                } catch {
+                    // ignore fallback failure
                 }
             }
         }
-
-        console.warn("Secure document unavailable at path:", resolvedPath);
-        return '';
     }
+
+    console.warn("Secure document unavailable at path:", resolvedPath);
+    return '';
 };
 
 /**
@@ -331,8 +334,7 @@ export const getBatchSignedURLs = async (storagePaths: (string | any)[]): Promis
 };
 
 /**
- * Downloads a file at storagePath as a Blob via getSecureDocumentURL signed URL,
- * with fallback to direct getBlob.
+ * Downloads a file at storagePath as a Blob via getSecureDocumentURL signed URL (UDF-AUD-256).
  */
 export const getSecureBlob = async (storagePath: string | any): Promise<Blob> => {
     let resolvedPath: string = typeof storagePath === 'object' && storagePath !== null && 'storagePath' in storagePath
@@ -350,23 +352,17 @@ export const getSecureBlob = async (storagePath: string | any): Promise<Blob> =>
         return await resp.blob();
     }
 
-    // 1. Try secure Cloud Function signed URL
-    try {
-        const getSecureDocFn = httpsCallable<{ storagePath: string }, { success: boolean; url: string }>(functions, 'getSecureDocumentURL');
-        const result = await getSecureDocFn({ storagePath: resolvedPath });
-        if (result.data?.success && result.data?.url) {
-            const resp = await fetch(result.data.url);
-            if (resp.ok) {
-                return await resp.blob();
-            }
+    // Strictly use secure Cloud Function signed URL (storage.rules denies direct client reads)
+    const getSecureDocFn = httpsCallable<{ storagePath: string }, { success: boolean; url: string }>(functions, 'getSecureDocumentURL');
+    const result = await getSecureDocFn({ storagePath: resolvedPath });
+    if (result.data?.success && result.data?.url) {
+        const resp = await fetch(result.data.url);
+        if (resp.ok) {
+            return await resp.blob();
         }
-    } catch (cfErr) {
-        console.warn('[STORAGE] getSecureBlob Cloud Function failed, falling back to direct getBlob:', cfErr);
+        throw new Error(`HTTP error fetching signed document: ${resp.status}`);
     }
-
-    // 2. Direct getBlob fallback
-    await ensureAuthenticated();
-    return await getBlob(ref(storage, resolvedPath));
+    throw new Error('Secure document signed URL unavailable.');
 };
 
 /**
@@ -383,9 +379,8 @@ export const revokeSecureURL = (url?: string | null): void => {
 };
 
 /**
- * Upload a document with real-time progress tracking (resumable).
- * Used for joining form file uploads.
- * Falls back to direct upload if signed URL approach is unavailable.
+ * Upload a document with real-time progress tracking via signed URL (UDF-AUD-256).
+ * Used for joining form and employee document uploads.
  */
 export const uploadDocumentWithProgress = async (
     file: File,
@@ -394,28 +389,14 @@ export const uploadDocumentWithProgress = async (
     options?: FileCompressionOptions
 ): Promise<string> => {
     const processedFile = await autoCompressFile(file, options);
-    return new Promise((resolve, reject) => {
-        const storageRef = ref(storage, path);
-        const uploadTask: UploadTask = uploadBytesResumable(storageRef, processedFile);
-
-        uploadTask.on('state_changed',
-            (snapshot) => {
-                const percent = Math.round((snapshot.bytesTransferred / snapshot.totalBytes) * 100);
-                onProgress?.(percent);
-            },
-            (error) => {
-                console.error('[STORAGE] Upload error:', error);
-                reject(error);
-            },
-            async () => {
-                try {
-                    resolve(uploadTask.snapshot.ref.fullPath);
-                } catch (err) {
-                    reject(err);
-                }
-            }
-        );
-    });
+    const context = path.startsWith('employees/')
+        ? 'employee'
+        : path.startsWith('staff_accounts/')
+            ? 'profile'
+            : path.startsWith('public/') || path.startsWith('site_assets/') || path.startsWith('blog_assets/') || path.startsWith('portal_assets/')
+                ? 'admin'
+                : 'onboarding';
+    return await uploadViaSignedUrl(context, path, processedFile, onProgress);
 };
 
 
@@ -429,7 +410,8 @@ export const uploadSubmissionDocument = async (
     file: File,
     onProgress?: (percent: number) => void,
     customFolder?: string,
-    options?: FileCompressionOptions
+    options?: FileCompressionOptions,
+    correctionAuth?: CorrectionUploadAuth
 ): Promise<string> => {
     const processedFile = await autoCompressFile(file, options);
     const safeName = `${Date.now()}_${processedFile.name}`;
@@ -447,7 +429,7 @@ export const uploadSubmissionDocument = async (
 
     try {
         // Primary: Cloud Function signed URL (no storage rules, no query limit)
-        return await uploadViaSignedUrl('onboarding', storagePath, processedFile, onProgress);
+        return await uploadViaSignedUrl('onboarding', storagePath, processedFile, onProgress, correctionAuth);
     } catch (cfError: any) {
         console.error('[STORAGE] Signed URL upload failed:', cfError);
         throw new Error(cfError?.message || 'Secure upload service unavailable. Please retry.');
@@ -457,11 +439,12 @@ export const uploadSubmissionDocument = async (
 export const uploadEmployeeDocument = async (
     employeeId: string,
     file: File,
-    docType: string
+    docType: string,
+    correctionAuth?: CorrectionUploadAuth
 ) => {
     const storagePath = `employees/${employeeId}/joining/${docType}_${file.name}`;
     try {
-        return await uploadViaSignedUrl('employee', storagePath, file);
+        return await uploadViaSignedUrl('employee', storagePath, file, undefined, correctionAuth);
     } catch (cfError: any) {
         console.error('[STORAGE] Signed URL upload failed:', cfError);
         throw new Error(cfError?.message || 'Secure upload service unavailable. Please retry.');
@@ -534,6 +517,10 @@ function compressImage(file: File, maxSize: number, quality: number): Promise<Fi
             ctx.drawImage(img, 0, 0, width, height);
             canvas.toBlob(
                 (blob) => {
+                    if (!blob) {
+                        reject(new Error('Failed to compress image: empty canvas blob'));
+                        return;
+                    }
                     const originalName = file.name;
                     const dotIndex = originalName.lastIndexOf('.');
                     const baseName = dotIndex !== -1 ? originalName.substring(0, dotIndex) : originalName;
@@ -554,7 +541,10 @@ function compressImage(file: File, maxSize: number, quality: number): Promise<Fi
  * Handles storage path string or object containing storagePath.
  * Calls deleteStoragePath Cloud Function to bypass storage.rules deny-all.
  */
-export const deleteStorageFile = async (filePath: string | any): Promise<boolean> => {
+export const deleteStorageFile = async (
+    filePath: string | any,
+    correctionAuth?: CorrectionUploadAuth
+): Promise<boolean> => {
     let resolvedPath: string = typeof filePath === 'object' && filePath !== null && 'storagePath' in filePath
         ? filePath.storagePath
         : (typeof filePath === 'string' ? filePath : '');
@@ -572,31 +562,25 @@ export const deleteStorageFile = async (filePath: string | any): Promise<boolean
         return false;
     }
 
-    // 1. Try Cloud Function (Admin SDK on backend)
+    // Admin SDK Cloud Function (direct client Storage writes are blocked by deny-all storage.rules)
     try {
-        const deleteFn = httpsCallable<{ storagePath: string; isFolder?: boolean }, { success: boolean }>(functions, 'deleteStoragePath');
-        const res = await deleteFn({ storagePath: resolvedPath, isFolder: false });
+        const deleteFn = httpsCallable<
+            { storagePath: string; isFolder?: boolean; correctionToken?: string; correctionSessionToken?: string },
+            { success: boolean }
+        >(functions, 'deleteStoragePath');
+        const res = await deleteFn({
+            storagePath: resolvedPath,
+            isFolder: false,
+            ...(correctionAuth?.correctionToken ? { correctionToken: correctionAuth.correctionToken } : {}),
+            ...(correctionAuth?.correctionSessionToken ? { correctionSessionToken: correctionAuth.correctionSessionToken } : {}),
+        });
         if (res.data?.success) {
             console.log(`[STORAGE] Deleted file via Cloud Function: ${resolvedPath}`);
             return true;
         }
+        return false;
     } catch (cfErr: any) {
-        console.warn(`[STORAGE] deleteStoragePath Cloud Function error for ${resolvedPath}, trying client fallback:`, cfErr?.message || cfErr);
-    }
-
-    // 2. Client-side fallback
-    try {
-        await ensureAuthenticated();
-        const fileRef = ref(storage, resolvedPath);
-        await deleteObject(fileRef);
-        console.log(`[STORAGE] Deleted file via client SDK: ${resolvedPath}`);
-        return true;
-    } catch (err: any) {
-        if (err?.code === 'storage/object-not-found') {
-            // Already deleted or doesn't exist
-            return true;
-        }
-        console.warn(`[STORAGE] Failed to delete file at ${resolvedPath}:`, err?.message || err);
+        console.warn(`[STORAGE] deleteStoragePath Cloud Function failed for ${resolvedPath}:`, cfErr?.message || cfErr);
         return false;
     }
 };
@@ -608,32 +592,14 @@ export const deleteStorageFile = async (filePath: string | any): Promise<boolean
 export const deleteStorageFolder = async (folderPath: string): Promise<void> => {
     if (!folderPath) return;
 
-    // 1. Try Cloud Function (Admin SDK on backend)
     try {
         const deleteFn = httpsCallable<{ storagePath: string; isFolder?: boolean }, { success: boolean }>(functions, 'deleteStoragePath');
         const res = await deleteFn({ storagePath: folderPath, isFolder: true });
         if (res.data?.success) {
             console.log(`[STORAGE] Deleted folder via Cloud Function: ${folderPath}`);
-            return;
         }
     } catch (cfErr: any) {
-        console.warn(`[STORAGE] deleteStoragePath Cloud Function error for folder ${folderPath}, trying client fallback:`, cfErr?.message || cfErr);
-    }
-
-    // 2. Client-side fallback
-    try {
-        const folderRef = ref(storage, folderPath);
-        const res = await listAll(folderRef);
-        
-        const deletePromises = res.items.map(itemRef => deleteObject(itemRef));
-        const subfolderPromises = res.prefixes.map(prefixRef => deleteStorageFolder(prefixRef.fullPath));
-        
-        await Promise.all([...deletePromises, ...subfolderPromises]);
-    } catch (err: any) {
-        // Ignore "object-not-found" or "unauthorized" errors if the folder was already empty/non-existent
-        if (err.code !== 'storage/object-not-found' && err.code !== 'storage/unauthorized') {
-            console.error(`Failed to delete storage folder ${folderPath}:`, err);
-        }
+        console.warn(`[STORAGE] deleteStoragePath Cloud Function failed for folder ${folderPath}:`, cfErr?.message || cfErr);
     }
 };
 

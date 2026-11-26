@@ -16,6 +16,7 @@ const EmployeeFileUploadField: React.FC<EmployeeFieldProps> = ({ field, value, o
   const [isResolving, setIsResolving] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
   const [isUploading, setIsUploading] = useState(false);
+  const [uploadError, setUploadError] = useState<string | null>(null);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -160,14 +161,19 @@ const EmployeeFileUploadField: React.FC<EmployeeFieldProps> = ({ field, value, o
       return;
     }
 
+    setUploadError(null);
     // 2. Validate absolute maximum uncompressed ceiling (15MB)
     const MAX_UNCOMPRESSED_CEILING = 15 * 1024 * 1024;
     if (file.size > MAX_UNCOMPRESSED_CEILING) {
-      alert("File size exceeds 15MB limit. Please choose a smaller file.");
+      setUploadError("File size exceeds 15MB limit. Please choose a smaller file.");
       return;
     }
 
     const maxMB = field.maxFileSizeMB || 5;
+    const previousStoragePath =
+      typeof value === 'object' && value !== null && 'storagePath' in value
+        ? String((value as any).storagePath || '')
+        : (typeof value === 'string' ? value : '');
 
     setIsUploading(true);
     setUploadProgress(0);
@@ -176,7 +182,7 @@ const EmployeeFileUploadField: React.FC<EmployeeFieldProps> = ({ field, value, o
       const fileToUpload = await autoCompressFile(file);
 
       if (fileToUpload.size > maxMB * 1024 * 1024) {
-        alert(`File size (${(fileToUpload.size / (1024 * 1024)).toFixed(2)}MB) exceeds limit of ${maxMB}MB even after compression.`);
+        setUploadError(`File size (${(fileToUpload.size / (1024 * 1024)).toFixed(2)}MB) exceeds limit of ${maxMB}MB even after compression.`);
         return;
       }
 
@@ -187,10 +193,21 @@ const EmployeeFileUploadField: React.FC<EmployeeFieldProps> = ({ field, value, o
         draftId || undefined,
         { skipCompression: true }
       );
+      if (
+        previousStoragePath &&
+        previousStoragePath !== path &&
+        (previousStoragePath.startsWith('onboarding/') ||
+          previousStoragePath.startsWith('submissions/') ||
+          previousStoragePath.startsWith('draft_submissions/'))
+      ) {
+        import('../../src/services/storageService')
+          .then(({ deleteStorageFile }) => deleteStorageFile(previousStoragePath))
+          .catch((delErr) => console.warn("Could not delete replaced file from storage:", delErr));
+      }
       onChange(field.id, path);
     } catch (err: any) {
       console.error("Background upload failed:", err);
-      alert(`File upload failed: ${err.message || err}`);
+      setUploadError(`File upload failed: ${err.message || err}`);
       onChange(field.id, null);
     } finally {
       setIsUploading(false);
@@ -447,7 +464,7 @@ const EmployeeFileUploadField: React.FC<EmployeeFieldProps> = ({ field, value, o
                         }
                       } catch (err) {
                         console.error("Failed to view secure document:", err);
-                        alert("Failed to view document.");
+                        setUploadError("Failed to view document.");
                       } finally {
                         setIsResolving(false);
                       }
@@ -493,8 +510,15 @@ const EmployeeFileUploadField: React.FC<EmployeeFieldProps> = ({ field, value, o
             <Button
               type="button"
               onClick={async () => {
+                setUploadError(null);
                 if (fileInputRef.current) fileInputRef.current.value = '';
-                if (valPath && typeof valPath === 'string' && valPath.startsWith('submissions/')) {
+                if (
+                  valPath &&
+                  typeof valPath === 'string' &&
+                  (valPath.startsWith('onboarding/') ||
+                    valPath.startsWith('submissions/') ||
+                    valPath.startsWith('draft_submissions/'))
+                ) {
                   try {
                     const { deleteStorageFile } = await import('../../src/services/storageService');
                     await deleteStorageFile(valPath);
@@ -519,10 +543,10 @@ const EmployeeFileUploadField: React.FC<EmployeeFieldProps> = ({ field, value, o
       )}
 
       {/* Validation Feedback */}
-      {error && (
+      {(error || uploadError) && (
         <p className="mt-1.5 text-xs text-red-600 font-medium flex items-center gap-1" id={`${field.id}-error`}>
           <AlertCircle size={12} />
-          {error}
+          {error || uploadError}
         </p>
       )}
 

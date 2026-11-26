@@ -106,6 +106,26 @@ export const resolveEmployeeDoc = async (idOrEmployeeId: string): Promise<{ ref:
         return { ref: doc0.ref, snap: doc0, data: { id: doc0.id, ...doc0.data() } as unknown as FirestoreEmployee };
     }
 
+    // 5. Query by uid (UDF-AUD-120)
+    try {
+        const qUid = query(collection(db, EMPLOYEES_COLLECTION), where('uid', '==', cleanId), limit(1));
+        const snapUid = await getDocs(qUid);
+        if (!snapUid.empty) {
+            const doc0 = snapUid.docs[0];
+            return { ref: doc0.ref, snap: doc0, data: { id: doc0.id, ...doc0.data() } as unknown as FirestoreEmployee };
+        }
+    } catch {}
+
+    // 6. Query by linkedUid (UDF-AUD-120)
+    try {
+        const qLinked = query(collection(db, EMPLOYEES_COLLECTION), where('linkedUid', '==', cleanId), limit(1));
+        const snapLinked = await getDocs(qLinked);
+        if (!snapLinked.empty) {
+            const doc0 = snapLinked.docs[0];
+            return { ref: doc0.ref, snap: doc0, data: { id: doc0.id, ...doc0.data() } as unknown as FirestoreEmployee };
+        }
+    } catch {}
+
     return null;
 };
 
@@ -1146,6 +1166,8 @@ export const getSubmissions = async (status?: string) => {
     } as OnboardingSubmission));
 };
 
+let _sitesListCache: { ts: number; list: { id: string; name: string }[] } | null = null;
+
 export const getPaginatedSubmissions = async (
     status: string,
     pageSize: number = 20,
@@ -1160,70 +1182,112 @@ export const getPaginatedSubmissions = async (
         return { submissions: [], hasMore: false, lastDoc: null };
     }
 
-    // Determine if we need to do in-memory filtering
-    const hasSiteFilter = siteFieldId && siteValue && siteValue !== 'ALL';
-    const hasSearchFilter = searchTerm && searchTerm.trim() !== '';
+    const hasSiteFilter = Boolean(siteValue && siteValue !== 'ALL');
+    const hasSearchFilter = Boolean(searchTerm && searchTerm.trim() !== '');
+    const allowedSites = hasSiteFilter ? (Array.isArray(siteValue) ? siteValue : [siteValue!]).filter(Boolean) : [];
 
     if (hasSiteFilter || hasSearchFilter) {
-        // Fetch all documents for this status ordered by timestamp to filter in-memory
-        const baseQuery = query(
-            collection(db, SUBMISSIONS_COLLECTION),
-            where("status", "==", status),
-            orderBy("timestamp", "desc")
-        );
-        const snapshot = await getDocs(baseQuery);
-        
-        let allSubmissions = snapshot.docs.map(doc => {
-            const sub = doc.data() as any;
+        let rawDocs: QueryDocumentSnapshot[] = [];
+
+        if (hasSiteFilter && allowedSites.length > 0) {
+            // Query strictly with server-side siteId constraint to honor firestore.rules for branch staff (UDF-AUD-62, UDF-AUD-206)
+            const chunks: string[][] = [];
+            for (let i = 0; i < allowedSites.length; i += 10) {
+                chunks.push(allowedSites.slice(i, i + 10));
+            }
+            const chunkSnaps = await Promise.all(
+                chunks.map(async (chunk) => {
+                    try {
+                        const orderedQ = query(
+                            collection(db, SUBMISSIONS_COLLECTION),
+                            where("status", "==", status),
+                            where("siteId", "in", chunk),
+                            orderBy("timestamp", "desc"),
+                            limit(250)
+                        );
+                        return await getDocs(orderedQ);
+                    } catch {
+                        const fallbackQ = query(
+                            collection(db, SUBMISSIONS_COLLECTION),
+                            where("status", "==", status),
+                            where("siteId", "in", chunk),
+                            limit(250)
+                        );
+                        return await getDocs(fallbackQ);
+                    }
+                })
+            );
+            const seenIds = new Set<string>();
+            chunkSnaps.forEach((snap) => {
+                snap.docs.forEach((d) => {
+                    if (!seenIds.has(d.id)) {
+                        seenIds.add(d.id);
+                        rawDocs.push(d);
+                    }
+                });
+            });
+            rawDocs.sort((a, b) => {
+                const ta = (a.data() as any)?.timestamp?.toMillis?.() || new Date((a.data() as any)?.timestamp || 0).getTime() || 0;
+                const tb = (b.data() as any)?.timestamp?.toMillis?.() || new Date((b.data() as any)?.timestamp || 0).getTime() || 0;
+                return tb - ta;
+            });
+        } else {
+            // Global search: bounded server query instead of unbounded collection download (UDF-AUD-62)
+            const baseQuery = query(
+                collection(db, SUBMISSIONS_COLLECTION),
+                where("status", "==", status),
+                orderBy("timestamp", "desc"),
+                limit(300)
+            );
+            const snapshot = await getDocs(baseQuery);
+            rawDocs = snapshot.docs;
+        }
+
+        let allSubmissions = rawDocs.map(docSnap => {
+            const sub = docSnap.data() as any;
             return {
-                id: doc.id,
+                id: docSnap.id,
                 ...sub,
                 data: { ...(sub.formData || {}), ...(sub.data || {}) },
-                _doc: doc // Keep reference to doc for pagination cursor
+                _doc: docSnap
             } as any;
         });
 
-        // 1. Apply Site Filter
+        // 1. Verify Site Filter against cached site ID/name map
         if (hasSiteFilter) {
-            const allowed = Array.isArray(siteValue) ? siteValue : [siteValue];
-            
-            // Fetch sites to resolve site ID <-> site Name mapping for backward compatibility
             let sitesList: { id: string; name: string }[] = [];
-            try {
-                const sitesSnap = await getDoc(doc(db, 'settings', 'sites'));
-                if (sitesSnap.exists()) {
-                    const rawSites = (sitesSnap.data()?.sites as any[]) || [];
-                    sitesList = rawSites.map(s => ({ id: s.id, name: s.name || '' }));
+            if (_sitesListCache && (Date.now() - _sitesListCache.ts < 60000)) {
+                sitesList = _sitesListCache.list;
+            } else {
+                try {
+                    const sitesSnap = await getDoc(doc(db, 'settings', 'sites'));
+                    if (sitesSnap.exists()) {
+                        const rawSites = (sitesSnap.data()?.sites as any[]) || [];
+                        sitesList = rawSites.map(s => ({ id: s.id, name: s.name || '' }));
+                        _sitesListCache = { ts: Date.now(), list: sitesList };
+                    }
+                } catch (e) {
+                    console.warn("Failed to load sites setting:", e);
                 }
-            } catch (e) {
-                console.warn("Failed to load sites setting:", e);
             }
 
+            const allowedNames = sitesList.filter(s => allowedSites.includes(s.id)).map(s => s.name.toLowerCase());
             allSubmissions = allSubmissions.filter(sub => {
-                const val = sub.data?.[siteFieldId] || sub.siteId || sub.siteName || sub.currentSiteId;
+                if (sub.siteId && allowedSites.includes(sub.siteId)) return true;
+                if (sub.currentSiteId && allowedSites.includes(sub.currentSiteId)) return true;
+                const val = (siteFieldId && sub.data?.[siteFieldId]) || sub.siteId || sub.siteName || sub.currentSiteId;
                 if (!val) return false;
-                
-                // Case A: The stored value is already a site ID
-                if (allowed.includes(val)) return true;
-                if (sub.siteId && allowed.includes(sub.siteId)) return true;
-                if (sub.currentSiteId && allowed.includes(sub.currentSiteId)) return true;
-                
-                // Case B: The stored value is a site Name (legacy submission)
-                // Find if the site with this name is allowed
+                if (allowedSites.includes(val)) return true;
                 const matchedSite = sitesList.find(s => s.name.toLowerCase() === String(val).toLowerCase());
-                if (matchedSite && allowed.includes(matchedSite.id)) return true;
-
-                // Case C: Fallback check if the stored value matches any allowed site name directly
-                const allowedNames = sitesList.filter(s => allowed.includes(s.id)).map(s => s.name.toLowerCase());
+                if (matchedSite && allowedSites.includes(matchedSite.id)) return true;
                 if (allowedNames.includes(String(val).toLowerCase())) return true;
-
                 return false;
             });
         }
 
         // 2. Apply Search Filter across applicantName, employeeId, docId, phone, aadhaar, recruiter, and invite
         if (hasSearchFilter) {
-            const term = searchTerm.trim().toLowerCase();
+            const term = (searchTerm || '').trim().toLowerCase();
             allSubmissions = allSubmissions.filter(sub => {
                 const targetValue = sub[searchField] || sub.data?.[searchField] || '';
                 const empId = sub.employeeId || sub.badgeId || sub.id || '';
@@ -1402,29 +1466,65 @@ export const getPaginatedEmployees = async (
         }
     }
 
-    let snapshot;
+    let snapshot: any;
     try {
         snapshot = await getDocs(q);
     } catch (err: any) {
-        // If Firestore rejects a complex compound constraint (e.g. inequality with array-contains-any or in),
-        // fallback to running simple range search query and filter site/status constraints in memory
-        log.warn("getPaginatedEmployees Firestore compound query error, falling back to memory filtering:", err.message);
-        if (searchTerm && searchTerm.trim() !== '') {
-            const term = searchTerm.trim();
-            const searchPath = getFieldPath(searchField);
-            const fallbackQ = query(
-                collection(db, EMPLOYEES_COLLECTION),
-                where(searchPath, ">=", term),
-                where(searchPath, "<=", term + '\uf8ff'),
-                limit(pageSize * 3)
+        // Fallback when Firestore rejects complex compound constraint, keeping allowedSiteIds enforced in-query (UDF-AUD-207)
+        log.warn("getPaginatedEmployees Firestore compound query error, falling back safely:", err.message);
+        const isSearchMode = Boolean(searchTerm && searchTerm.trim() !== '');
+        const term = (searchTerm || '').trim();
+        const searchPath = getFieldPath(searchField);
+        const activeFlag = viewMode === 'ACTIVE' || viewMode === 'PENDING' || viewMode === 'BLOCKED';
+
+        if (allowedSiteIds && allowedSiteIds !== 'ALL' && Array.isArray(allowedSiteIds) && allowedSiteIds.length > 0) {
+            const chunks: string[][] = [];
+            for (let i = 0; i < allowedSiteIds.length; i += 10) {
+                chunks.push(allowedSiteIds.slice(i, i + 10));
+            }
+            const chunkSnaps = await Promise.all(
+                chunks.map(chunk => {
+                    const fallbackQ = isSearchMode
+                        ? query(
+                            collection(db, EMPLOYEES_COLLECTION),
+                            where("currentSiteId", "in", chunk),
+                            where(searchPath, ">=", term),
+                            where(searchPath, "<=", term + '\uf8ff'),
+                            limit(pageSize * 3)
+                        )
+                        : query(
+                            collection(db, EMPLOYEES_COLLECTION),
+                            where("currentSiteId", "in", chunk),
+                            where("isActive", "==", activeFlag),
+                            limit(pageSize * 3)
+                        );
+                    return getDocs(fallbackQ).catch(() =>
+                        getDocs(query(collection(db, EMPLOYEES_COLLECTION), where("currentSiteId", "in", chunk), limit(pageSize * 3)))
+                    );
+                })
             );
-            snapshot = await getDocs(fallbackQ);
+            const seen = new Set<string>();
+            const mergedDocs: any[] = [];
+            chunkSnaps.forEach(s => s.docs.forEach(d => {
+                if (!seen.has(d.id)) {
+                    seen.add(d.id);
+                    mergedDocs.push(d);
+                }
+            }));
+            snapshot = { docs: mergedDocs };
         } else {
-            const fallbackQ = query(
-                collection(db, EMPLOYEES_COLLECTION),
-                where("isActive", "==", viewMode === 'ACTIVE' || viewMode === 'PENDING' || viewMode === 'BLOCKED'),
-                limit(pageSize * 3)
-            );
+            const fallbackQ = isSearchMode
+                ? query(
+                    collection(db, EMPLOYEES_COLLECTION),
+                    where(searchPath, ">=", term),
+                    where(searchPath, "<=", term + '\uf8ff'),
+                    limit(pageSize * 3)
+                )
+                : query(
+                    collection(db, EMPLOYEES_COLLECTION),
+                    where("isActive", "==", activeFlag),
+                    limit(pageSize * 3)
+                );
             snapshot = await getDocs(fallbackQ);
         }
     }
@@ -1786,21 +1886,10 @@ export const updateSubmissionStatus = async (
             const employeeName = (data.applicantName || getApplicantName(data.formData, data.originalFormSections) || 'Unknown').trim();
             const newFolderName = `${empId} - ${employeeName}`;
 
-            // ============================================================
-            // DRIVE-FIRST: Rename + Move folder BEFORE creating employee
-            // If this fails, approval is blocked to prevent orphaned records
-            // ============================================================
             const oldFolderName = (data.driveFolderName || `${submissionId} - ${employeeName}`).trim();
-            try {
-                await approveEmployeeFolder(oldFolderName, newFolderName);
-                log.log(`[DRIVE_SYNC] Folder approved: "${oldFolderName}" → "${newFolderName}" (Pending → Active)`);
-            } catch (driveErr: any) {
-                console.error("[DRIVE_SYNC_ERROR] Folder approve (rename+move) failed:", driveErr);
-                throw new Error(`Drive folder sync failed. The folder "${oldFolderName}" could not be moved to Active Employees. Please check Google Drive and try again. (${driveErr.message})`);
-            }
 
             // ============================================================
-            // FIRESTORE: Create employee record ONLY after Drive succeeds
+            // FIRESTORE: Create employee record BEFORE Drive sync
             // ============================================================
             const resolvedJoiningDate = customJoiningDate ? new Date(customJoiningDate).toISOString() : new Date().toISOString();
             const initialSiteId = data.formData.siteId || 'Unassigned';
@@ -1899,19 +1988,19 @@ export const updateSubmissionStatus = async (
                 driveFolderName: newFolderName,
                 authProvider: data.authProvider || 'manual',
                 linkedGoogleEmail: data.linkedGoogleEmail || '',
-                inviteId: (customRecruiter !== undefined && !customRecruiter.id) ? null : (data.inviteId || null),
-                recruitedBy: customRecruiter !== undefined ? (customRecruiter.id || null) : (data.recruitedBy || null),
-                recruitedByName: customRecruiter !== undefined ? (customRecruiter.name || null) : (data.recruitedByName || null),
-                duplicateCheck: liveDuplicateCheck.isDuplicate ? liveDuplicateCheck : (data.duplicateCheck || null),
-                aadhaarNumber: liveAadhaar || null,
-                panNumber: livePan || null,
-                uanNumber: liveUan || null,
-                phoneNumber: livePhone || null,
-                previousEmployeeId: (liveDuplicateCheck?.matchType === 'EX_EMPLOYEE_REHIRE' && liveDuplicateCheck.matchedId)
+                inviteId: ((customRecruiter !== undefined && !customRecruiter.id) ? null : (data.inviteId || null)) as any,
+                recruitedBy: (customRecruiter !== undefined ? (customRecruiter.id || null) : (data.recruitedBy || null)) as any,
+                recruitedByName: (customRecruiter !== undefined ? (customRecruiter.name || null) : (data.recruitedByName || null)) as any,
+                duplicateCheck: (liveDuplicateCheck.isDuplicate ? liveDuplicateCheck : (data.duplicateCheck || null)) as any,
+                aadhaarNumber: (liveAadhaar || null) as any,
+                panNumber: (livePan || null) as any,
+                uanNumber: (liveUan || null) as any,
+                phoneNumber: (livePhone || null) as any,
+                previousEmployeeId: ((liveDuplicateCheck?.matchType === 'EX_EMPLOYEE_REHIRE' && liveDuplicateCheck.matchedId)
                     ? liveDuplicateCheck.matchedId
                     : (data.duplicateCheck?.matchType === 'EX_EMPLOYEE_REHIRE' && data.duplicateCheck.matchedId)
                         ? data.duplicateCheck.matchedId
-                        : null
+                        : null) as any
             };
 
             if (newEmployee.authProvider === 'manual') {
@@ -1919,7 +2008,7 @@ export const updateSubmissionStatus = async (
                     newEmployee.passwordHash = data.passwordHash;
                     newEmployee.isDefaultPassword = data.isDefaultPassword || false;
                 } else {
-                    newEmployee.passwordHash = null;
+                    newEmployee.passwordHash = null as any;
                     newEmployee.isDefaultPassword = true;
                 }
             }
@@ -2057,6 +2146,14 @@ export const updateSubmissionStatus = async (
                         finalizedAt: new Date().toISOString()
                     });
                 } catch {}
+            }
+
+            // Sync Google Drive AFTER employees/{submissionId} and storage migration have committed (UDF-AUD-468)
+            try {
+                await approveEmployeeFolder(oldFolderName, newFolderName, submissionId);
+                log.log(`[DRIVE_SYNC] Folder approved: "${oldFolderName}" → "${newFolderName}" (Pending → Active)`);
+            } catch (driveErr: any) {
+                console.warn(`[DRIVE_SYNC_WARN] Post-approval Drive sync warning for "${newFolderName}":`, driveErr);
             }
         } else {
             // Non-approval status updates
@@ -2240,23 +2337,27 @@ export const subscribeToEmployeeById = (uid: string, callback: (employee: Firest
 };
 
 export const subscribeToEmployeeByUid = (uid: string, callback: (employee: FirestoreEmployee | null) => void) => {
-    log.log(`[employeeService] Subscribing to employee by UID field/Doc ID: ${uid}`);
+    log.log(`[employeeService] Subscribing to employee by UID/linkedUid/verified Email: ${uid}`);
     
     const docRef = doc(db, EMPLOYEES_COLLECTION, uid);
     const qByUid = query(collection(db, EMPLOYEES_COLLECTION), where("uid", "==", uid));
-    const qByEmail = query(collection(db, EMPLOYEES_COLLECTION), where("linkedGoogleEmail", "==", auth.currentUser?.email || ""));
+    const qByLinkedUid = query(collection(db, EMPLOYEES_COLLECTION), where("linkedUid", "==", uid));
+    const currentUser = auth.currentUser;
+    const verifiedEmail = currentUser?.emailVerified && currentUser.email ? currentUser.email.toLowerCase().trim() : '';
 
     let docEmp: FirestoreEmployee | null = null;
     let uidEmp: FirestoreEmployee | null = null;
+    let linkedEmp: FirestoreEmployee | null = null;
     let emailEmp: FirestoreEmployee | null = null;
 
     let hasDocReturned = false;
     let hasUidReturned = false;
-    let hasEmailReturned = false;
+    let hasLinkedReturned = false;
+    let hasEmailReturned = !verifiedEmail;
 
     const emit = () => {
-        if (!hasDocReturned || !hasUidReturned || !hasEmailReturned) return;
-        const candidate = docEmp || uidEmp || emailEmp;
+        if (!hasDocReturned || !hasUidReturned || !hasLinkedReturned || !hasEmailReturned) return;
+        const candidate = docEmp || uidEmp || linkedEmp || emailEmp;
         callback(candidate);
     };
 
@@ -2275,16 +2376,7 @@ export const subscribeToEmployeeByUid = (uid: string, callback: (employee: Fires
     });
 
     const unsubUid = onSnapshot(qByUid, (snap) => {
-        if (!snap.empty) {
-            uidEmp = { id: snap.docs[0].id, ...snap.docs[0].data() } as unknown as FirestoreEmployee;
-            // Auto-update UID field if missing/mismatched on the found doc to link it permanently
-            const docRefTarget = snap.docs[0].ref;
-            if (snap.docs[0].data().uid !== uid) {
-                updateDoc(docRefTarget, { uid }).catch(e => console.warn("Failed to auto-update employee uid field:", e));
-            }
-        } else {
-            uidEmp = null;
-        }
+        uidEmp = !snap.empty ? ({ id: snap.docs[0].id, ...snap.docs[0].data() } as unknown as FirestoreEmployee) : null;
         hasUidReturned = true;
         emit();
     }, (error) => {
@@ -2293,28 +2385,39 @@ export const subscribeToEmployeeByUid = (uid: string, callback: (employee: Fires
         emit();
     });
 
-    const unsubEmail = onSnapshot(qByEmail, (snap) => {
-        if (!snap.empty) {
-            emailEmp = { id: snap.docs[0].id, ...snap.docs[0].data() } as unknown as FirestoreEmployee;
-            // Auto-update UID field if missing/mismatched to link it permanently
-            const docRefTarget = snap.docs[0].ref;
-            if (snap.docs[0].data().uid !== uid) {
-                updateDoc(docRefTarget, { uid }).catch(() => {});
-            }
-        } else {
-            emailEmp = null;
-        }
-        hasEmailReturned = true;
+    const unsubLinked = onSnapshot(qByLinkedUid, (snap) => {
+        linkedEmp = !snap.empty ? ({ id: snap.docs[0].id, ...snap.docs[0].data() } as unknown as FirestoreEmployee) : null;
+        hasLinkedReturned = true;
         emit();
     }, (error) => {
-        console.error("subscribeToEmployeeByUid Email Error:", error);
-        hasEmailReturned = true;
+        console.error("subscribeToEmployeeByUid LinkedUid Error:", error);
+        hasLinkedReturned = true;
         emit();
     });
+
+    let unsubEmail: () => void = () => {};
+    if (verifiedEmail) {
+        const qByEmail = query(
+            collection(db, EMPLOYEES_COLLECTION),
+            where("linkedGoogleEmail", "==", verifiedEmail),
+            where("isActive", "==", true),
+            limit(1)
+        );
+        unsubEmail = onSnapshot(qByEmail, (snap) => {
+            emailEmp = !snap.empty ? ({ id: snap.docs[0].id, ...snap.docs[0].data() } as unknown as FirestoreEmployee) : null;
+            hasEmailReturned = true;
+            emit();
+        }, (error) => {
+            console.error("subscribeToEmployeeByUid Email Error:", error);
+            hasEmailReturned = true;
+            emit();
+        });
+    }
 
     return () => {
         unsubDoc();
         unsubUid();
+        unsubLinked();
         unsubEmail();
     };
 };
@@ -2351,21 +2454,12 @@ export const updateEmployeeLeaveBalance = async (employeeId: string, leaveType: 
 };
 
 export const updateSubmissionEmployeeId = async (submissionId: string, oldId: string, newId: string) => {
-    // 1. Check if new ID is already taken
-    const exists = await checkEmployeeIdExists(newId);
-    if (exists) {
-        throw new Error(`Employee ID "${newId}" is already taken.`);
-    }
-
-    // 2. Update Submission
-    const subRef = doc(db, SUBMISSIONS_COLLECTION, submissionId);
-    await updateDoc(subRef, { employeeId: newId });
-
-    // 3. Update Employee Document
-    const resolvedEmp = (await resolveEmployeeDoc(submissionId)) || (oldId ? await resolveEmployeeDoc(oldId) : null);
-    if (resolvedEmp) {
-        await updateDoc(resolvedEmp.ref, { employeeId: newId });
-    }
+    const cleanNewId = (newId || '').trim().toUpperCase();
+    const fn = httpsCallable<
+        { submissionId: string; oldId: string; newId: string },
+        { success: boolean; submissionId: string; oldId: string; newId: string; updatedRecords: number }
+    >(functions, 'updateEmployeeIdServer');
+    await fn({ submissionId, oldId, newId: cleanNewId });
 };
 
 export const revertSubmissionWorkflow = async (
@@ -2389,15 +2483,22 @@ export const revertSubmissionWorkflow = async (
             await deleteDoc(resolvedEmp.ref);
         }
 
-        // Move files back in Storage and rename/restore in Drive (Asynchronous background)
+        // Move files back in Storage from employees/${submissionId}/joining (or legacy employees/${empId}) and rename/restore in Drive (UDF-AUD-37, UDF-AUD-213)
         (async () => {
             try {
                 const empId = data.employeeId || submissionId;
-                const currentStoragePath = `employees/${empId}`;
                 const targetStoragePath = `onboarding/${submissionId}`;
-                
-                log.log(`[REVERT_CLEANUP] Reverting Firebase Storage from: "${currentStoragePath}" to "${targetStoragePath}"`);
-                await moveStorageFiles(currentStoragePath, targetStoragePath);
+                const candidatePrefixes = Array.from(new Set([
+                    `employees/${submissionId}/joining`,
+                    `employees/${empId}/joining`,
+                    `employees/${empId}`
+                ]));
+
+                for (const prefix of candidatePrefixes) {
+                    try {
+                        await moveStorageFiles(prefix, targetStoragePath);
+                    } catch {}
+                }
 
                 const employeeName = data.applicantName || getApplicantName(data.formData, data.originalFormSections) || 'Unknown';
                 const currentFolderName = `${empId} - ${employeeName}`;
@@ -2425,6 +2526,21 @@ export const revertSubmissionWorkflow = async (
         timestamp: new Date().toISOString()
     };
 
+    const empIdForRewrite = data.employeeId || '';
+    const replacePathPrefix = (raw: string): string => {
+        let updated = raw;
+        const prefixes = [
+            `employees/${submissionId}/joining`,
+            ...(empIdForRewrite ? [`employees/${empIdForRewrite}/joining`, `employees/${empIdForRewrite}`] : [])
+        ];
+        for (const p of prefixes) {
+            if (updated.includes(p)) {
+                updated = updated.replace(p, `onboarding/${submissionId}`);
+            }
+        }
+        return updated;
+    };
+
     const rewritePaths = (obj: any): any => {
         if (!obj || typeof obj !== 'object') return obj;
         if (Array.isArray(obj)) return obj.map(rewritePaths);
@@ -2432,9 +2548,9 @@ export const revertSubmissionWorkflow = async (
         for (const k of Object.keys(obj)) {
             const val = obj[k];
             if (val && typeof val === 'object' && typeof val.storagePath === 'string') {
-                res[k] = { ...val, storagePath: val.storagePath.replace(`employees/${data.employeeId}`, `onboarding/${submissionId}`) };
-            } else if (typeof val === 'string' && data.employeeId && val.includes(`employees/${data.employeeId}`)) {
-                res[k] = val.replace(`employees/${data.employeeId}`, `onboarding/${submissionId}`);
+                res[k] = { ...val, storagePath: replacePathPrefix(val.storagePath) };
+            } else if (typeof val === 'string') {
+                res[k] = replacePathPrefix(val);
             } else {
                 res[k] = rewritePaths(val);
             }
@@ -2442,12 +2558,14 @@ export const revertSubmissionWorkflow = async (
         return res;
     };
     const updatedFormData = data.formData ? rewritePaths(data.formData) : data.formData;
+    const updatedDataField = (data as any).data ? rewritePaths((data as any).data) : (data as any).data;
 
     await updateDoc(subRef, {
         status: 'Pending Review',
         currentLevel: targetLevel,
         employeeId: '', // Clear assigned ID
         formData: updatedFormData,
+        ...(updatedDataField !== undefined ? { data: updatedDataField } : {}),
         approvalHistory: [...currentHistory, revertEntry],
         lastUpdated: new Date().toISOString()
     });
@@ -2484,28 +2602,28 @@ export const softDeleteSubmission = async (submissionId: string) => {
                 deletedAt: new Date().toISOString(),
                 isActive: false
             });
-        }
-
-        // 3. Move to universal recycle bin (UDF-AUD-38)
-        try {
-            const { moveToRecycleBin } = await import('./recycleBinService');
-            const currentUser = auth.currentUser;
-            await moveToRecycleBin({
-                itemType: 'SUBMISSION',
-                name: applicantName || 'Onboarding Submission',
-                originalId: submissionId,
-                originalCollection: SUBMISSIONS_COLLECTION,
-                data: data,
-                deletedByUid: currentUser?.uid || 'admin',
-                deletedByName: currentUser?.displayName || currentUser?.email || 'Admin',
-                metadata: {
-                    employeeId: currentUniqueId,
-                    siteId: (data as any).siteId || (data as any).currentSiteId || '',
-                    siteName: (data as any).siteName || ''
-                }
-            });
-        } catch (binErr) {
-            console.warn('[RECYCLE_BIN_WARN] Could not move submission to recycle bin:', binErr);
+        } else {
+            // 3. Only move standalone submissions to universal recycle bin; deleted employees live exclusively in Master Employee List -> Recycle Bin (UDF-AUD-38)
+            try {
+                const { moveToRecycleBin } = await import('./recycleBinService');
+                const currentUser = auth.currentUser;
+                await moveToRecycleBin({
+                    itemType: 'SUBMISSION',
+                    name: applicantName || 'Onboarding Submission',
+                    originalId: submissionId,
+                    originalCollection: SUBMISSIONS_COLLECTION,
+                    data: data,
+                    deletedByUid: currentUser?.uid || 'admin',
+                    deletedByName: currentUser?.displayName || currentUser?.email || 'Admin',
+                    metadata: {
+                        employeeId: currentUniqueId,
+                        siteId: (data as any).siteId || (data as any).currentSiteId || '',
+                        siteName: (data as any).siteName || ''
+                    }
+                });
+            } catch (binErr) {
+                console.warn('[RECYCLE_BIN_WARN] Could not move submission to recycle bin:', binErr);
+            }
         }
     }
 };
@@ -2569,28 +2687,7 @@ export const softDeleteEmployee = async (identifier: string) => {
         } catch (driveErr) {
             console.warn("[DRIVE_WARN] Could not move Drive folder to Recycle Bin:", driveErr);
         }
-
-        // Move to universal recycle bin (UDF-AUD-38)
-        try {
-            const { moveToRecycleBin } = await import('./recycleBinService');
-            const currentUser = auth.currentUser;
-            await moveToRecycleBin({
-                itemType: 'EMPLOYEE',
-                name: name || (empData as any).fullName || 'Employee Record',
-                originalId: docId,
-                originalCollection: EMPLOYEES_COLLECTION,
-                data: empData,
-                deletedByUid: currentUser?.uid || 'admin',
-                deletedByName: currentUser?.displayName || currentUser?.email || 'Admin',
-                metadata: {
-                    employeeId: empId,
-                    siteId: empData.currentSiteId || (empData as any).siteId || '',
-                    siteName: (empData as any).siteName || ''
-                }
-            });
-        } catch (binErr) {
-            console.warn('[RECYCLE_BIN_WARN] Could not move employee to recycle bin:', binErr);
-        }
+        // Option A (UDF-AUD-38): Deleted employees stay solely in Master Employee List -> Recycle Bin (employees.deletedAt) so restore/purge remain single-source-of-truth.
     } else {
         // Fallback: Check if it is a pending submission
         const subRef = doc(db, SUBMISSIONS_COLLECTION, identifier);
@@ -2620,10 +2717,10 @@ export const restoreEmployee = async (targetId: string) => {
     const docId = empSnap.exists() ? empSnap.id : targetId;
     const empData = empSnap.exists() ? empSnap.data() as FirestoreEmployee : null;
     const empId = empData?.employeeId || targetId;
+    const wasRelieved = empData ? !!(empData.isRelieved || (empData as any)?.status === 'Relieved' || empData.relievingDate) : false;
 
     // 2. Restore employee document
     if (empSnap.exists()) {
-        const wasRelieved = !!(empData?.isRelieved || (empData as any)?.status === 'Relieved' || empData?.relievingDate);
         await updateDoc(empDocRef, {
             deletedAt: deleteField(),
             isActive: !wasRelieved,
@@ -2652,14 +2749,33 @@ export const restoreEmployee = async (targetId: string) => {
             status: subData.employeeId ? SubmissionStatus.APPROVED : 'Pending Review'
         });
 
-        // 4. Restore Drive folder
-        const applicantName = subData.applicantName || getApplicantName(subData.formData, subData.originalFormSections) || 'Unknown';
-        const driveUniqueId = empId || subData.employeeId || targetId;
-        try {
-            await restoreEmployeeFolderFromRecycleBin(applicantName, driveUniqueId, subData.driveFolderName);
-        } catch (driveErr) {
-            console.warn("[DRIVE_WARN] Could not restore Drive folder from Recycle Bin:", driveErr);
+        // 4. Restore Drive folder only for non-relieved active employees (UDF-AUD-214)
+        if (!wasRelieved) {
+            const applicantName = subData.applicantName || getApplicantName(subData.formData, subData.originalFormSections) || 'Unknown';
+            const driveUniqueId = empId || subData.employeeId || targetId;
+            try {
+                await restoreEmployeeFolderFromRecycleBin(applicantName, driveUniqueId, subData.driveFolderName);
+            } catch (driveErr) {
+                console.warn("[DRIVE_WARN] Could not restore Drive folder from Recycle Bin:", driveErr);
+            }
         }
+    }
+
+    // 5. Remove any legacy duplicate entries in universal recycle_bin for this restored employee (UDF-AUD-38)
+    try {
+        const candidateIds = Array.from(new Set([docId, empId, targetId].filter(Boolean))).slice(0, 10);
+        if (candidateIds.length > 0) {
+            const binSnap = await getDocs(
+                query(collection(db, 'recycle_bin'), where('originalId', 'in', candidateIds))
+            );
+            const matching = binSnap.docs.filter((d) => {
+                const t = String(d.data()?.itemType || '').toUpperCase();
+                return t === 'EMPLOYEE' || t === 'SUBMISSION';
+            });
+            await Promise.all(matching.map((d) => deleteDoc(d.ref).catch(() => {})));
+        }
+    } catch {
+        // Non-fatal cleanup for pre-existing legacy recycle_bin duplicates
     }
 };
 
@@ -2874,7 +2990,7 @@ export const rejoinEmployee = async (
         const initialAssignment: EmployeeAssignment = {
             id: uuidv4(),
             siteId,
-            subUnitId: subUnitId || null,
+            ...(subUnitId ? { subUnitId } : {}),
             designation,
             type: 'PRIMARY',
             joiningDate: rejoinDate,
@@ -3082,85 +3198,16 @@ export interface PromoteEmployeeParams {
 }
 
 export const promoteEmployee = async (params: PromoteEmployeeParams): Promise<PromotionRecord> => {
-    try {
-        const fn = httpsCallable<PromoteEmployeeParams, { success: boolean; promotionRecord: PromotionRecord }>(
-            functions,
-            'promoteEmployeeServer'
-        );
-        const res = await fn(params);
-        if (res.data && res.data.promotionRecord) {
-            return res.data.promotionRecord;
-        }
-    } catch (err: any) {
-        log.warn("[PROMOTE] Server promotion failed, falling back to direct write:", err);
+    // Strictly enforce server-side promotion (UDF-AUD-104)
+    const fn = httpsCallable<PromoteEmployeeParams, { success: boolean; promotionRecord: PromotionRecord }>(
+        functions,
+        'promoteEmployeeServer'
+    );
+    const res = await fn(params);
+    if (!res.data || !res.data.promotionRecord) {
+        throw new Error('Server promotion failed to return promotion record.');
     }
-
-    const { employeeId, newDesignation, effectiveDate, newSiteId, newSiteName, referenceNo, remarks, promotedBy } = params;
-    const resolved = await resolveEmployeeDoc(employeeId);
-    if (!resolved) throw new Error("Employee not found");
-    const { ref: empRef, data: empData } = resolved;
-
-    const currentDesignation = empData.designation 
-        || empData.profileData?.designation 
-        || (empData.data as any)?.designation 
-        || 'Staff';
-    const applicantName = empData.applicantName 
-        || (empData as any).employeeName 
-        || (empData.profileData as any)?.applicantName 
-        || 'Employee';
-
-    const cleanRefNo = (referenceNo && referenceNo.trim()) 
-        ? referenceNo.trim() 
-        : `UDF/PRM/${new Date().getFullYear()}/${Math.random().toString(36).substring(2, 7).toUpperCase()}`;
-
-    const promotionRecord: PromotionRecord = {
-        id: uuidv4(),
-        fromDesignation: currentDesignation,
-        toDesignation: newDesignation,
-        effectiveDate: effectiveDate || new Date().toISOString().split('T')[0],
-        siteId: newSiteId || empData.currentSiteId || '',
-        siteName: newSiteName || empData.siteName || '',
-        referenceNo: cleanRefNo,
-        remarks: remarks || '',
-        promotedAt: new Date().toISOString(),
-        promotedBy: promotedBy || 'Admin'
-    };
-
-    // Update active primary assignment designation as well if it exists
-    let updatedActiveAssignments = empData.activeAssignments ? [...empData.activeAssignments] : [];
-    if (updatedActiveAssignments.length > 0) {
-        updatedActiveAssignments = updatedActiveAssignments.map(a => {
-            if (a.type === 'PRIMARY') {
-                return {
-                    ...a,
-                    designation: newDesignation,
-                    ...(newSiteId ? { siteId: newSiteId } : {})
-                };
-            }
-            return a;
-        });
-    }
-
-    const updates: any = {
-        designation: newDesignation,
-        'profileData.designation': newDesignation,
-        promotionHistory: arrayUnion(promotionRecord),
-        lastPromotionDate: effectiveDate || new Date().toISOString().split('T')[0]
-    };
-
-    if (newSiteId) {
-        updates.currentSiteId = newSiteId;
-        if (newSiteName) updates.siteName = newSiteName;
-    }
-    if (updatedActiveAssignments.length > 0) {
-        updates.activeAssignments = updatedActiveAssignments;
-    }
-
-    await updateDoc(empRef, updates);
-
-    await logSystemAction('UPDATE', 'EMPLOYEES', `Promoted employee ${applicantName} (${employeeId}) from ${currentDesignation} to ${newDesignation}`);
-
-    return promotionRecord;
+    return res.data.promotionRecord;
 };
 
 export const relieveFromSite = async (
@@ -3632,7 +3679,7 @@ export const deleteAssociatedRecords = async (target: string | EmployeeFullConte
     // 9. Reward Redemptions
     await deleteMatchingDocs('reward_redemptions', ['userId', 'employeeId']);
 
-    // 10. Background Checks (BGV)
+    // 10. Background Checks (BGV) — tolerate permission errors cleanly if non-SuperAdmin deletes draft/submission (UDF-AUD-109)
     await deleteMatchingDocs('bgv_records', ['employeeId', 'targetId']);
 
     // 11. Correction Requests
@@ -3646,6 +3693,10 @@ export const deleteAssociatedRecords = async (target: string | EmployeeFullConte
     if (ctx.email) {
         await deleteMatchingDocs(DRAFTS_COLLECTION, ['ownerEmail']);
     }
+
+    // 14. Daily Quiz Logs & Gamification Logs (client rules deny direct delete on immutable ledgers, best-effort cleanup - UDF-AUD-109)
+    await deleteMatchingDocs('daily_quiz_logs', ['userId', 'employeeId']).catch(() => {});
+    await deleteMatchingDocs('gamification_logs', ['userId', 'employeeId']).catch(() => {});
 };
 
 export const getEmployeeRecordCounts = async (target: string | EmployeeFullContext) => {
@@ -3732,10 +3783,17 @@ export const getEmployeeRecordCounts = async (target: string | EmployeeFullConte
         countUniqueMatchingDocs('correction_requests', ['targetId', 'submissionId']),
         // 12. Notifications
         countUniqueMatchingDocs(NOTIFICATIONS_COL, ['targetUserId']),
-        // 13. Onboarding Submissions
+        // 13. Onboarding Submissions (verify submissionId doc actually exists - UDF-AUD-220)
         (async () => {
-            if (ctx.submissionId) return 1;
-            return countUniqueMatchingDocs(SUBMISSIONS_COLLECTION, ['employeeId', 'linkedUid']);
+            const subDocIds = new Set<string>();
+            const baseCount = await countUniqueMatchingDocs(SUBMISSIONS_COLLECTION, ['employeeId', 'linkedUid']);
+            if (ctx.submissionId) {
+                try {
+                    const directSnap = await getDoc(doc(db, SUBMISSIONS_COLLECTION, ctx.submissionId));
+                    if (directSnap.exists()) subDocIds.add(directSnap.id);
+                } catch {}
+            }
+            return Math.max(baseCount, subDocIds.size);
         })(),
         // 14. Application Drafts
         (async () => {
@@ -3871,6 +3929,7 @@ const filterSerializable = (obj: any): any => {
 
 export const saveFormDraft = async (data: any, sectionIndex: number, draftId?: string) => {
     const user = await ensureAuthenticated();
+    if (!user) throw new Error('Authentication required to save draft.');
     
     // Always use the draftId (which is the pre-generated Portal ID) if provided.
     // If not provided and user is authenticated (e.g. Google user), reuse their existing cloud draft if one exists.
@@ -4066,7 +4125,7 @@ export const bulkSoftDeleteSubmissions = async (ids: string[]) => {
     const results = { success: 0, errors: [] as string[] };
 
     // 1. Fetch all submission data in chunks (Firestore 'in' limit is 30)
-    const chunks = [];
+    const chunks: string[][] = [];
     for (let i = 0; i < ids.length; i += 30) {
         chunks.push(ids.slice(i, i + 30));
     }
@@ -4086,7 +4145,7 @@ export const bulkSoftDeleteSubmissions = async (ids: string[]) => {
 
     const existingEmployeeIds = new Set<string>();
     if (candidateEmpDocIds.length > 0) {
-        const empChunks = [];
+        const empChunks: string[][] = [];
         for (let i = 0; i < candidateEmpDocIds.length; i += 30) {
             empChunks.push(candidateEmpDocIds.slice(i, i + 30));
         }
@@ -4145,7 +4204,7 @@ export const bulkPermanentDeleteSubmissions = async (ids: string[]) => {
     const results = { success: 0, errors: [] as string[] };
 
     // 1. Fetch all submission data
-    const chunks = [];
+    const chunks: string[][] = [];
     for (let i = 0; i < ids.length; i += 30) {
         chunks.push(ids.slice(i, i + 30));
     }
@@ -4165,7 +4224,7 @@ export const bulkPermanentDeleteSubmissions = async (ids: string[]) => {
 
     const existingEmployeeIds = new Set<string>();
     if (candidateEmpDocIds.length > 0) {
-        const empChunks = [];
+        const empChunks: string[][] = [];
         for (let i = 0; i < candidateEmpDocIds.length; i += 30) {
             empChunks.push(candidateEmpDocIds.slice(i, i + 30));
         }
@@ -4263,11 +4322,10 @@ export const verifyEmployeeLogin = async (employeeId: string, password: string, 
             const snapSub = await getDocs(qSub);
             
             if (!snapSub.empty) {
-                const doc = snapSub.docs[0];
-                if (uid) await updateDoc(doc.ref, { uid });
-                const sub = doc.data() as any;
+                const subDoc = snapSub.docs[0];
+                const sub = subDoc.data() as any;
                 return {
-                    id: doc.id,
+                    id: subDoc.id,
                     ...sub,
                     data: { ...(sub.formData || {}), ...(sub.data || {}) }
                 } as SubmittedFormData;
@@ -4280,11 +4338,10 @@ export const verifyEmployeeLogin = async (employeeId: string, password: string, 
             const snapEmp = await getDocs(qEmp);
 
             if (!snapEmp.empty) {
-                const doc = snapEmp.docs[0];
-                if (uid) await updateDoc(doc.ref, { uid });
-                const emp = doc.data() as any;
+                const empDoc = snapEmp.docs[0];
+                const emp = empDoc.data() as any;
                 return {
-                    id: doc.id,
+                    id: empDoc.id,
                     ...emp,
                     status: 'Approved',
                     data: emp.profileData || {}
@@ -4365,6 +4422,11 @@ export const getSiteHeadcounts = async (sites: Site[], formSections: FormSection
 let _empLookupCache: { scopeKey: string; timestamp: number; data: Record<string, { name: string, siteName: string, id: string, siteId?: string }> } | null = null;
 
 export const getEmployeeLookupMap = async (formSections: FormSection[], allowedSiteIds?: string[]) => {
+    // Fail closed when a delegated staff member has 0 assigned sites (UDF-AUD-96, UDF-AUD-203)
+    if (allowedSiteIds !== undefined && allowedSiteIds.length === 0) {
+        return {};
+    }
+
     const scopeKey = allowedSiteIds === undefined ? '__ALL__' : [...allowedSiteIds].sort().join(',');
     // If cache is fresh (less than 60s old) and matches the scope, return cached map instantly (0 reads)
     if (_empLookupCache && _empLookupCache.scopeKey === scopeKey && (Date.now() - _empLookupCache.timestamp < 60000)) {
@@ -4375,47 +4437,37 @@ export const getEmployeeLookupMap = async (formSections: FormSection[], allowedS
         .flatMap(s => s.fields || [])
         .find(f => f && f.label && (f.label.toLowerCase().includes('unit') || f.label.toLowerCase().includes('facility')));
 
-    // Fallback lookup if unitField is missing
     const unitFieldId = unitField?.id;
     const lookup: Record<string, { name: string, siteName: string, id: string, siteId?: string }> = {};
 
-    // Fetch both active and past employees so past records (disciplinary, leaves, resignations) resolve names correctly (EDGE-D4C-02)
-    // If scoped by allowedSiteIds, chunk into groups of 10 to satisfy Firestore limits without truncating beyond 10 sites (UDF-AUD-96)
+    const addDocToLookup = (d: any) => {
+        const data = d.data() as any;
+        const empId = data.employeeId || d.id;
+        lookup[empId] = {
+            id: d.id,
+            name: data.applicantName || 'Unknown',
+            siteName: data.siteName || (unitFieldId ? (data.data?.[unitFieldId] || '') : ''),
+            siteId: data.currentSiteId || data.siteId || ''
+        };
+    };
+
     if (allowedSiteIds && allowedSiteIds.length > 0) {
         const chunks: string[][] = [];
         for (let i = 0; i < allowedSiteIds.length; i += 10) {
             chunks.push(allowedSiteIds.slice(i, i + 10));
         }
-        const snapshots = await Promise.all(
-            chunks.map(chunk => getDocs(query(
-                collection(db, EMPLOYEES_COLLECTION),
-                where("currentSiteId", "in", chunk)
-            )))
-        );
+        const queryBatches = chunks.flatMap(chunk => [
+            getDocs(query(collection(db, EMPLOYEES_COLLECTION), where("currentSiteId", "in", chunk))).catch(() => null),
+            getDocs(query(collection(db, EMPLOYEES_COLLECTION), where("siteId", "in", chunk))).catch(() => null),
+            getDocs(query(collection(db, EMPLOYEES_COLLECTION), where("assignedSiteIds", "array-contains-any", chunk))).catch(() => null)
+        ]);
+        const snapshots = await Promise.all(queryBatches);
         snapshots.forEach(snapshot => {
-            snapshot.docs.forEach(doc => {
-                const data = doc.data() as any;
-                const empId = data.employeeId || doc.id;
-                lookup[empId] = {
-                    id: doc.id,
-                    name: data.applicantName || 'Unknown',
-                    siteName: data.siteName || (unitFieldId ? (data.data?.[unitFieldId] || '') : ''),
-                    siteId: data.currentSiteId || data.siteId || ''
-                };
-            });
+            snapshot?.docs.forEach(addDocToLookup);
         });
     } else {
-        const snapshot = await getDocs(query(collection(db, EMPLOYEES_COLLECTION)));
-        snapshot.docs.forEach(doc => {
-            const data = doc.data() as any;
-            const empId = data.employeeId || doc.id;
-            lookup[empId] = {
-                id: doc.id,
-                name: data.applicantName || 'Unknown',
-                siteName: data.siteName || (unitFieldId ? (data.data?.[unitFieldId] || '') : ''),
-                siteId: data.currentSiteId || data.siteId || ''
-            };
-        });
+        const snapshot = await getDocs(query(collection(db, EMPLOYEES_COLLECTION), limit(2000)));
+        snapshot.docs.forEach(addDocToLookup);
     }
 
     _empLookupCache = { scopeKey, timestamp: Date.now(), data: lookup };
@@ -4467,7 +4519,7 @@ export const getDashboardAnalytics = async (
         }
     }
 
-    // 2. Recent Hires (Last 30 Days)
+    // 2. Recent Hires (Last 30 Days) — site-scoped query to obey firestore.rules & avoid full-collection scan (UDF-AUD-205)
     let recentHires = 0;
     if (allowed?.employees !== false) {
         try {
@@ -4476,21 +4528,43 @@ export const getDashboardAnalytics = async (
             } else {
                 const thirtyDaysAgo = new Date();
                 thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
+                const cutoffIso = thirtyDaysAgo.toISOString();
                 if (!allowedSiteIds) {
                     const hiresQuery = query(
                         collection(db, EMPLOYEES_COLLECTION),
-                        where("joiningDate", ">=", thirtyDaysAgo.toISOString())
+                        where("joiningDate", ">=", cutoffIso)
                     );
                     const hiresSnap = await getCountFromServer(hiresQuery);
                     recentHires = hiresSnap.data().count;
                 } else {
-                    const hiresQuery = query(
-                        collection(db, EMPLOYEES_COLLECTION),
-                        where("joiningDate", ">=", thirtyDaysAgo.toISOString())
+                    const chunks: string[][] = [];
+                    for (let i = 0; i < allowedSiteIds.length; i += 10) {
+                        chunks.push(allowedSiteIds.slice(i, i + 10));
+                    }
+                    const seenHireIds = new Set<string>();
+                    const chunkSnaps = await Promise.all(
+                        chunks.map(chunk =>
+                            getDocs(query(
+                                collection(db, EMPLOYEES_COLLECTION),
+                                where("currentSiteId", "in", chunk),
+                                where("joiningDate", ">=", cutoffIso)
+                            )).catch(() =>
+                                getDocs(query(
+                                    collection(db, EMPLOYEES_COLLECTION),
+                                    where("currentSiteId", "in", chunk),
+                                    limit(500)
+                                )).catch(() => null)
+                            )
+                        )
                     );
-                    const { getDocs } = await import('firebase/firestore');
-                    const snap = await getDocs(hiresQuery);
-                    recentHires = snap.docs.filter(d => allowedSiteIds.includes(d.data().currentSiteId)).length;
+                    chunkSnaps.forEach(snap => {
+                        snap?.docs.forEach(d => {
+                            if ((d.data().joiningDate || '') >= cutoffIso) {
+                                seenHireIds.add(d.id);
+                            }
+                        });
+                    });
+                    recentHires = seenHireIds.size;
                 }
             }
         } catch (e) {
@@ -4498,7 +4572,7 @@ export const getDashboardAnalytics = async (
         }
     }
 
-    // 3. Leaves by Type (Pending vs Approved)
+    // 3. Leaves by Type (Pending vs Approved) — chunk allowedSiteIds without 10-site truncation (UDF-AUD-205)
     const leavesByType: Record<string, { pending: number, approved: number }> = {};
     if (allowed?.leaves !== false && leavePolicy && leavePolicy.leaveTypes) {
         const promises = leavePolicy.leaveTypes.map(async (type) => {
@@ -4507,31 +4581,34 @@ export const getDashboardAnalytics = async (
                     leavesByType[type.label] = { pending: 0, approved: 0 };
                     return;
                 }
-                let pendingQ = query(
-                    collection(db, LEAVE_REQ_COL),
-                    where("leaveType", "==", type.typeId),
-                    where("status", "==", "Pending")
-                );
-                let approvedQ = query(
-                    collection(db, LEAVE_REQ_COL),
-                    where("leaveType", "==", type.typeId),
-                    where("status", "==", "Approved")
-                );
-
-                if (allowedSiteIds) {
-                    pendingQ = query(pendingQ, where("siteId", "in", allowedSiteIds.slice(0, 10)));
-                    approvedQ = query(approvedQ, where("siteId", "in", allowedSiteIds.slice(0, 10)));
+                if (!allowedSiteIds) {
+                    const [pendingSnap, approvedSnap] = await Promise.all([
+                        getCountFromServer(query(collection(db, LEAVE_REQ_COL), where("leaveType", "==", type.typeId), where("status", "==", "Pending"))),
+                        getCountFromServer(query(collection(db, LEAVE_REQ_COL), where("leaveType", "==", type.typeId), where("status", "==", "Approved")))
+                    ]);
+                    leavesByType[type.label] = {
+                        pending: pendingSnap.data().count,
+                        approved: approvedSnap.data().count
+                    };
+                } else {
+                    const chunks: string[][] = [];
+                    for (let i = 0; i < allowedSiteIds.length; i += 10) {
+                        chunks.push(allowedSiteIds.slice(i, i + 10));
+                    }
+                    const chunkResults = await Promise.all(
+                        chunks.map(async (chunk) => {
+                            const [pSnap, aSnap] = await Promise.all([
+                                getCountFromServer(query(collection(db, LEAVE_REQ_COL), where("leaveType", "==", type.typeId), where("status", "==", "Pending"), where("siteId", "in", chunk))),
+                                getCountFromServer(query(collection(db, LEAVE_REQ_COL), where("leaveType", "==", type.typeId), where("status", "==", "Approved"), where("siteId", "in", chunk)))
+                            ]);
+                            return { p: pSnap.data().count, a: aSnap.data().count };
+                        })
+                    );
+                    leavesByType[type.label] = {
+                        pending: chunkResults.reduce((acc, c) => acc + c.p, 0),
+                        approved: chunkResults.reduce((acc, c) => acc + c.a, 0)
+                    };
                 }
-
-                const [pendingSnap, approvedSnap] = await Promise.all([
-                    getCountFromServer(pendingQ),
-                    getCountFromServer(approvedQ)
-                ]);
-
-                leavesByType[type.label] = {
-                    pending: pendingSnap.data().count,
-                    approved: approvedSnap.data().count
-                };
             } catch (err) {
                 log.log("[getDashboardAnalytics] Leaves by type query skipped/restricted:", type.label, err);
                 leavesByType[type.label] = { pending: 0, approved: 0 };
@@ -4571,14 +4648,49 @@ export const getEmployeeTimeline = async (employeeId: string): Promise<TimelineE
     // 1. Deep resolution of employee or submission data
     const empData: any = await getEmployeeById(employeeId);
 
-    // Collect all related IDs (doc ID, employeeId, submissionId, temporaryId, previousEmployeeId, uid, linkedUid, portalId) (UDF-AUD-211)
+    // Collect all related IDs (doc ID, employeeId, submissionId, temporaryId, previousEmployeeId, uid, linkedUid, portalId) (UDF-AUD-92, UDF-AUD-211)
     const idSet = new Set<string>([employeeId, employeeId.trim(), employeeId.trim().toUpperCase()]);
     if (empData) {
         if (empData.id) idSet.add(empData.id);
         if (empData.employeeId) idSet.add(empData.employeeId);
         if (empData.submissionId) idSet.add(empData.submissionId);
         if (empData.temporaryId) idSet.add(empData.temporaryId);
-        if (empData.previousEmployeeId) idSet.add(empData.previousEmployeeId);
+        if (empData.previousEmployeeId) {
+            idSet.add(empData.previousEmployeeId);
+            try {
+                const priorEmp = await getEmployeeById(empData.previousEmployeeId);
+                if (priorEmp) {
+                    if (priorEmp.id) idSet.add(priorEmp.id);
+                    if ((priorEmp as any).employeeId) idSet.add((priorEmp as any).employeeId);
+                    if ((priorEmp as any).submissionId) idSet.add((priorEmp as any).submissionId);
+                    if ((priorEmp as any).uid) idSet.add((priorEmp as any).uid);
+                    if ((priorEmp as any).linkedUid) idSet.add((priorEmp as any).linkedUid);
+                    if ((priorEmp as any).portalId) idSet.add((priorEmp as any).portalId);
+                    if ((priorEmp as any).relievingDate) {
+                        events.push({
+                            id: `prior-relieve-${(priorEmp as any).employeeId || priorEmp.id}`,
+                            type: 'RELIEVED',
+                            date: safeIsoDate((priorEmp as any).relievingDate),
+                            title: `Prior Stint Relieved (${(priorEmp as any).employeeId || priorEmp.id})`,
+                            description: `Prior employment ended at ${(priorEmp as any).siteName || (priorEmp as any).lastSiteId || 'previous site'}. Reason: ${(priorEmp as any).relievingReason || 'Relieved'}.`,
+                            status: 'Relieved',
+                            employeeId: (priorEmp as any).employeeId || empData?.employeeId || employeeId
+                        });
+                    }
+                    if ((priorEmp as any).joiningDate) {
+                        events.push({
+                            id: `prior-join-${(priorEmp as any).employeeId || priorEmp.id}`,
+                            type: 'JOINED',
+                            date: safeIsoDate((priorEmp as any).joiningDate),
+                            title: `Prior Stint Joined (${(priorEmp as any).employeeId || priorEmp.id})`,
+                            description: `Prior stint started as ${(priorEmp as any).designation || 'Security Guard'} at ${(priorEmp as any).siteName || 'previous site'}.`,
+                            status: 'Approved',
+                            employeeId: (priorEmp as any).employeeId || empData?.employeeId || employeeId
+                        });
+                    }
+                }
+            } catch {}
+        }
         if (empData.uid) idSet.add(empData.uid);
         if (empData.linkedUid) idSet.add(empData.linkedUid);
         if (empData.portalId) idSet.add(empData.portalId);
@@ -4699,11 +4811,12 @@ export const getEmployeeTimeline = async (employeeId: string): Promise<TimelineE
         });
     }
 
-    // 7. Fetch Leave Requests across all related IDs
+    // 7. Fetch Leave Requests across all related IDs (including uid field - UDF-AUD-211)
     try {
-        const leavePromises = relatedIds.map(rid => 
-            getDocs(query(collection(db, LEAVE_REQ_COL), where('employeeId', '==', rid))).catch(() => ({ forEach: () => {} } as any))
-        );
+        const leavePromises = relatedIds.flatMap(rid => [
+            getDocs(query(collection(db, LEAVE_REQ_COL), where('employeeId', '==', rid))).catch(() => ({ forEach: () => {} } as any)),
+            getDocs(query(collection(db, LEAVE_REQ_COL), where('uid', '==', rid))).catch(() => ({ forEach: () => {} } as any))
+        ]);
         const leaveSnaps = await Promise.all(leavePromises);
         const seenLeaveIds = new Set<string>();
 
@@ -4725,11 +4838,13 @@ export const getEmployeeTimeline = async (employeeId: string): Promise<TimelineE
         });
     } catch (_) {}
 
-    // 8. Fetch Disciplinary Actions across all related IDs
+    // 8. Fetch Disciplinary Actions across all related IDs (including uid and targetUserId - UDF-AUD-211)
     try {
-        const discPromises = relatedIds.map(rid => 
-            getDocs(query(collection(db, 'disciplinary_actions'), where('employeeId', '==', rid))).catch(() => ({ forEach: () => {} } as any))
-        );
+        const discPromises = relatedIds.flatMap(rid => [
+            getDocs(query(collection(db, 'disciplinary_actions'), where('employeeId', '==', rid))).catch(() => ({ forEach: () => {} } as any)),
+            getDocs(query(collection(db, 'disciplinary_actions'), where('uid', '==', rid))).catch(() => ({ forEach: () => {} } as any)),
+            getDocs(query(collection(db, 'disciplinary_actions'), where('targetUserId', '==', rid))).catch(() => ({ forEach: () => {} } as any))
+        ]);
         const discSnaps = await Promise.all(discPromises);
         const seenDiscIds = new Set<string>();
 
@@ -4851,6 +4966,7 @@ export const getEmployeeTimeline = async (employeeId: string): Promise<TimelineE
 export const searchAllEmployees = async (searchTerm: string, allowedSiteIds?: string[]) => {
     const results: any[] = [];
     if (!searchTerm.trim()) return results;
+    if (allowedSiteIds !== undefined && allowedSiteIds.length === 0) return results;
 
     const rawTerm = searchTerm.trim();
     const termUpper = rawTerm.toUpperCase();
@@ -4859,32 +4975,48 @@ export const searchAllEmployees = async (searchTerm: string, allowedSiteIds?: st
 
     const queries: any[] = [];
 
-    // 1. Employees by applicantName (ALL-CAPS and Capitalized)
-    queries.push(query(collection(db, EMPLOYEES_COLLECTION), where('applicantName', '>=', termUpper), where('applicantName', '<=', termUpper + '\uf8ff'), limit(20)));
-    if (termCapitalized !== termUpper) {
-        queries.push(query(collection(db, EMPLOYEES_COLLECTION), where('applicantName', '>=', termCapitalized), where('applicantName', '<=', termCapitalized + '\uf8ff'), limit(20)));
-    }
-
-    // 2. Employees by employeeId
-    queries.push(query(collection(db, EMPLOYEES_COLLECTION), where('employeeId', '>=', termUpper), where('employeeId', '<=', termUpper + '\uf8ff'), limit(20)));
-
-    // 3. Employees by phoneNumber
-    if (digitsOnly.length >= 4) {
-        queries.push(query(collection(db, EMPLOYEES_COLLECTION), where('phoneNumber', '>=', digitsOnly), where('phoneNumber', '<=', digitsOnly + '\uf8ff'), limit(20)));
-    }
-
-    // 4. Submissions by applicantName (ALL-CAPS and Capitalized)
-    queries.push(query(collection(db, SUBMISSIONS_COLLECTION), where('applicantName', '>=', termUpper), where('applicantName', '<=', termUpper + '\uf8ff'), limit(20)));
-    if (termCapitalized !== termUpper) {
-        queries.push(query(collection(db, SUBMISSIONS_COLLECTION), where('applicantName', '>=', termCapitalized), where('applicantName', '<=', termCapitalized + '\uf8ff'), limit(20)));
-    }
-
-    // 5. Submissions by employeeId / temporaryId
-    queries.push(query(collection(db, SUBMISSIONS_COLLECTION), where('employeeId', '>=', termUpper), where('employeeId', '<=', termUpper + '\uf8ff'), limit(20)));
-
-    // 6. Submissions by phoneNumber
-    if (digitsOnly.length >= 4) {
-        queries.push(query(collection(db, SUBMISSIONS_COLLECTION), where('phoneNumber', '>=', digitsOnly), where('phoneNumber', '<=', digitsOnly + '\uf8ff'), limit(20)));
+    if (allowedSiteIds && allowedSiteIds.length > 0) {
+        // Server-side site-scoped search queries to satisfy firestore.rules for branch staff (UDF-AUD-92, UDF-AUD-208)
+        const chunks: string[][] = [];
+        for (let i = 0; i < allowedSiteIds.length; i += 10) {
+            chunks.push(allowedSiteIds.slice(i, i + 10));
+        }
+        chunks.forEach(chunk => {
+            queries.push(query(collection(db, EMPLOYEES_COLLECTION), where('currentSiteId', 'in', chunk), where('applicantName', '>=', termUpper), where('applicantName', '<=', termUpper + '\uf8ff'), limit(20)));
+            if (termCapitalized !== termUpper) {
+                queries.push(query(collection(db, EMPLOYEES_COLLECTION), where('currentSiteId', 'in', chunk), where('applicantName', '>=', termCapitalized), where('applicantName', '<=', termCapitalized + '\uf8ff'), limit(20)));
+            }
+            queries.push(query(collection(db, EMPLOYEES_COLLECTION), where('currentSiteId', 'in', chunk), where('employeeId', '>=', termUpper), where('employeeId', '<=', termUpper + '\uf8ff'), limit(20)));
+            if (digitsOnly.length >= 4) {
+                queries.push(query(collection(db, EMPLOYEES_COLLECTION), where('currentSiteId', 'in', chunk), where('phoneNumber', '>=', digitsOnly), where('phoneNumber', '<=', digitsOnly + '\uf8ff'), limit(20)));
+            }
+            queries.push(query(collection(db, SUBMISSIONS_COLLECTION), where('siteId', 'in', chunk), where('applicantName', '>=', termUpper), where('applicantName', '<=', termUpper + '\uf8ff'), limit(20)));
+            if (termCapitalized !== termUpper) {
+                queries.push(query(collection(db, SUBMISSIONS_COLLECTION), where('siteId', 'in', chunk), where('applicantName', '>=', termCapitalized), where('applicantName', '<=', termCapitalized + '\uf8ff'), limit(20)));
+            }
+            queries.push(query(collection(db, SUBMISSIONS_COLLECTION), where('siteId', 'in', chunk), where('employeeId', '>=', termUpper), where('employeeId', '<=', termUpper + '\uf8ff'), limit(20)));
+            if (digitsOnly.length >= 4) {
+                queries.push(query(collection(db, SUBMISSIONS_COLLECTION), where('siteId', 'in', chunk), where('phoneNumber', '>=', digitsOnly), where('phoneNumber', '<=', digitsOnly + '\uf8ff'), limit(20)));
+            }
+        });
+    } else {
+        // Global queries (SuperAdmin / SCOPE_ALL)
+        queries.push(query(collection(db, EMPLOYEES_COLLECTION), where('applicantName', '>=', termUpper), where('applicantName', '<=', termUpper + '\uf8ff'), limit(20)));
+        if (termCapitalized !== termUpper) {
+            queries.push(query(collection(db, EMPLOYEES_COLLECTION), where('applicantName', '>=', termCapitalized), where('applicantName', '<=', termCapitalized + '\uf8ff'), limit(20)));
+        }
+        queries.push(query(collection(db, EMPLOYEES_COLLECTION), where('employeeId', '>=', termUpper), where('employeeId', '<=', termUpper + '\uf8ff'), limit(20)));
+        if (digitsOnly.length >= 4) {
+            queries.push(query(collection(db, EMPLOYEES_COLLECTION), where('phoneNumber', '>=', digitsOnly), where('phoneNumber', '<=', digitsOnly + '\uf8ff'), limit(20)));
+        }
+        queries.push(query(collection(db, SUBMISSIONS_COLLECTION), where('applicantName', '>=', termUpper), where('applicantName', '<=', termUpper + '\uf8ff'), limit(20)));
+        if (termCapitalized !== termUpper) {
+            queries.push(query(collection(db, SUBMISSIONS_COLLECTION), where('applicantName', '>=', termCapitalized), where('applicantName', '<=', termCapitalized + '\uf8ff'), limit(20)));
+        }
+        queries.push(query(collection(db, SUBMISSIONS_COLLECTION), where('employeeId', '>=', termUpper), where('employeeId', '<=', termUpper + '\uf8ff'), limit(20)));
+        if (digitsOnly.length >= 4) {
+            queries.push(query(collection(db, SUBMISSIONS_COLLECTION), where('phoneNumber', '>=', digitsOnly), where('phoneNumber', '<=', digitsOnly + '\uf8ff'), limit(20)));
+        }
     }
 
     // Run parallel queries safely
@@ -4991,15 +5123,54 @@ export const adminUpdateEmployeeEmail = async (employeeId: string, newEmail: str
     const adminControlEmployeeAuth = httpsCallable(functions, 'adminControlEmployeeAuth');
     await adminControlEmployeeAuth({ employeeId, action: 'update_email', payload: { email: newEmail } });
     
-    // Also update profile display email in Firestore
+    // Also update profile display email across Form Builder keys & synced onboarding_submissions (UDF-AUD-215)
     try {
         const resolvedEmp = await resolveEmployeeDoc(employeeId);
         const empRef = resolvedEmp?.ref || doc(db, EMPLOYEES_COLLECTION, employeeId);
-        await updateDoc(empRef, {
+        const empData = resolvedEmp?.data as any;
+
+        const emailFieldIds: string[] = [];
+        try {
+            const secSnap = await getDoc(doc(db, 'settings', 'form_sections'));
+            if (secSnap.exists()) {
+                const secs = (secSnap.data().sections || []) as FormSection[];
+                secs.forEach(s => s.fields?.forEach(f => {
+                    if (f?.label && /email/i.test(f.label)) {
+                        emailFieldIds.push(f.id);
+                    }
+                }));
+            }
+        } catch {}
+
+        const empUpdates: Record<string, any> = {
             email: newEmail,
             'profileData.personalDetails.email': newEmail,
-            'data.email': newEmail
+            'data.email': newEmail,
+            'formData.email': newEmail
+        };
+        emailFieldIds.forEach(fid => {
+            empUpdates[`profileData.${fid}`] = newEmail;
+            empUpdates[`data.${fid}`] = newEmail;
+            empUpdates[`formData.${fid}`] = newEmail;
         });
+
+        await updateDoc(empRef, empUpdates);
+
+        // Sync onboarding_submissions
+        const subId = empData?.submissionId || empData?.portalId || resolvedEmp?.snap?.id;
+        if (subId) {
+            const subUpdates: Record<string, any> = {
+                email: newEmail,
+                'formData.personalDetails.email': newEmail,
+                'formData.email': newEmail,
+                'data.email': newEmail
+            };
+            emailFieldIds.forEach(fid => {
+                subUpdates[`formData.${fid}`] = newEmail;
+                subUpdates[`data.${fid}`] = newEmail;
+            });
+            await updateDoc(doc(db, SUBMISSIONS_COLLECTION, subId), subUpdates).catch(() => {});
+        }
     } catch (e) {
         log.warn("Failed to sync profile card display email in Firestore:", e);
     }
@@ -5045,6 +5216,19 @@ export const checkEmployeeStatus = async (employeeId: string) => {
     } catch (error: any) {
         log.error("checkEmployeeStatus via Cloud Function failed:", error);
         throw error;
+    }
+};
+
+/**
+ * SELF-SERVICE: Pre-verify identity details before advancing to new password step (UDF-AUD-52).
+ */
+export const verifyResetDetails = async (employeeId: string, details: any): Promise<void> => {
+    try {
+        const fn = httpsCallable(functions, 'verifyEmployeeResetDetails');
+        await fn({ employeeId: employeeId.trim().toUpperCase(), verificationDetails: details });
+    } catch (error: any) {
+        log.error("Verification pre-check failed:", error);
+        throw new Error(error.message || "Verification failed. Please ensure your details match your record.");
     }
 };
 
@@ -5300,40 +5484,13 @@ export const submitCorrectionResponse = async (
     onProgress?: (fieldId: string, status: 'loading' | 'done' | 'error', percent?: number) => void,
     sessionToken?: string | null
 ): Promise<void> => {
-    const requestRef = doc(db, CORRECTION_REQUESTS_COLLECTION, requestId);
-    const requestSnap = await getDoc(requestRef);
-    if (!requestSnap.exists()) throw new Error("Correction request not found");
-    const req = requestSnap.data() as CorrectionRequest;
+    // Load challenge metadata via public-safe Cloud Function instead of direct correction_requests read (UDF-AUD-200)
+    const challenge = await getCorrectionChallengeClient(requestId);
+    const req = challenge?.request as CorrectionRequest | undefined;
+    if (!req) throw new Error("Correction request not found");
     if (req.status !== 'pending') throw new Error("Correction link has already been used or has expired.");
-    
-    // Check if target exists
-    const targetCollection = req.targetType === 'employee' ? EMPLOYEES_COLLECTION : SUBMISSIONS_COLLECTION;
-    let targetRef = doc(db, targetCollection, req.targetId);
-    let targetData: any = {};
 
-    try {
-        let targetSnap = await getDoc(targetRef);
-
-        if (!targetSnap.exists() && req.targetType === 'employee') {
-            const q = query(collection(db, EMPLOYEES_COLLECTION), where("employeeId", "==", req.targetId), limit(1));
-            const qSnap = await getDocs(q);
-            if (!qSnap.empty) {
-                targetRef = qSnap.docs[0].ref;
-                targetSnap = qSnap.docs[0] as any;
-            }
-        }
-
-        if (targetSnap.exists()) {
-            targetData = targetSnap.data() as any;
-        }
-    } catch (readErr) {
-        log.warn("[submitCorrectionResponse] Direct target read restricted, proceeding with token metadata:", readErr);
-        targetData = req.requestedFieldValues || {};
-    }
-    
     const processedData = { ...updatedData };
-    const targetName = req.applicantName || 'Employee';
-    
     const getCleanFileName = (path: string): string => {
         if (!path) return '';
         const parts = path.split('/');
@@ -5346,49 +5503,29 @@ export const submitCorrectionResponse = async (
     };
 
     // 1. Process and upload any new Files (either File objects or background-uploaded string paths)
+    const correctionAuth = {
+        correctionToken: requestId,
+        ...(sessionToken ? { correctionSessionToken: sessionToken } : {})
+    };
     for (const [key, value] of Object.entries(updatedData)) {
         if (value && typeof value === 'object' && 'storagePath' in value) {
-            // Already resolved combined object, keep as is
             processedData[key] = value;
         } else if (value instanceof File) {
             onProgress?.(key, 'loading', 0);
             try {
-                let storagePath = '';
-                let driveUrl = '';
-                
-                // Auto-compress images client-side before upload
                 const { autoCompressFile } = await import('./storageService');
                 const fileToUpload = await autoCompressFile(value);
-
+                let storagePath = '';
                 if (req.targetType === 'employee') {
-                    log.log(`[STORAGE] Uploading corrected file ${fileToUpload.name} for employee ${req.targetId}...`);
-                    storagePath = await uploadEmployeeDocument(req.targetId, fileToUpload, key);
+                    storagePath = await uploadEmployeeDocument(req.targetId, fileToUpload, key, correctionAuth);
                 } else {
-                    log.log(`[STORAGE] Uploading corrected file ${fileToUpload.name} for submission ${req.targetId}...`);
                     storagePath = await uploadSubmissionDocument(key, fileToUpload, (percent) => {
-                        onProgress?.(key, 'loading', Math.round(percent * 0.7));
-                    }, req.targetId);
+                        onProgress?.(key, 'loading', Math.round(percent * 0.85));
+                    }, req.targetId, undefined, correctionAuth);
                 }
-                
-                log.log(`[DRIVE] Uploading corrected file ${fileToUpload.name} to Drive...`);
-                driveUrl = await uploadToDrive(fileToUpload, targetName, "Joining Documents", req.targetId);
-                
-                // Clean up old file if configured
-                if (req.deleteOldFiles) {
-                    const oldDoc = targetData.formData?.[key] || targetData.profileData?.[key] || targetData.data?.[key];
-                    if (oldDoc && typeof oldDoc === 'object' && oldDoc.storagePath) {
-                        log.log(`[STORAGE_CLEANUP] Deleting replaced file from Firebase Storage: ${oldDoc.storagePath}`);
-                        try {
-                            await deleteStorageFile(oldDoc.storagePath);
-                        } catch (delErr) {
-                            log.error(`[STORAGE_CLEANUP] Failed to delete old storage file:`, delErr);
-                        }
-                    }
-                }
-                
                 processedData[key] = {
                     storagePath,
-                    driveUrl
+                    driveUrl: ''
                 };
                 onProgress?.(key, 'done', 100);
             } catch (err) {
@@ -5397,43 +5534,18 @@ export const submitCorrectionResponse = async (
             }
         } else if (typeof value === 'string' && value.trim() !== '') {
             if (value.startsWith('onboarding/') || value.startsWith('employees/')) {
-                // Background-uploaded storage path (starts with onboarding/ or employees/)
                 onProgress?.(key, 'loading', 10);
                 try {
-                    log.log(`[DRIVE_BACKUP] Resolving background file: ${value}`);
-                    const blob = await getSecureBlob(value);
                     const cleanName = getCleanFileName(value);
-                    const fileObj = new File([blob], cleanName, { type: blob.type });
-                    
-                    onProgress?.(key, 'loading', 50);
-                    log.log(`[DRIVE_BACKUP] Uploading background file to Drive: ${cleanName}`);
-                    const driveUrl = await uploadToDrive(fileObj, targetName, "Joining Documents", req.targetId);
-                    
                     let finalStoragePath = value;
-                    if (req.targetType === 'employee') {
-                        // For employees, move it to employees/{empId}/joining/
+                    if (req.targetType === 'employee' && !value.startsWith(`employees/${req.targetId}/`)) {
                         const destPath = `employees/${req.targetId}/joining/${cleanName}`;
-                        log.log(`[STORAGE_SYNC] Moving background file to employee path: ${destPath}`);
                         await moveStorageFiles(value, destPath);
                         finalStoragePath = destPath;
                     }
-                    
-                    // Clean up old file if configured
-                    if (req.deleteOldFiles) {
-                        const oldDoc = targetData.formData?.[key] || targetData.profileData?.[key] || targetData.data?.[key];
-                        if (oldDoc && typeof oldDoc === 'object' && oldDoc.storagePath && oldDoc.storagePath !== finalStoragePath && oldDoc.storagePath !== value) {
-                            log.log(`[STORAGE_CLEANUP] Deleting replaced file from Firebase Storage: ${oldDoc.storagePath}`);
-                            try {
-                                await deleteStorageFile(oldDoc.storagePath);
-                            } catch (delErr) {
-                                log.error(`[STORAGE_CLEANUP] Failed to delete old storage file:`, delErr);
-                            }
-                        }
-                    }
-                    
                     processedData[key] = {
                         storagePath: finalStoragePath,
-                        driveUrl
+                        driveUrl: ''
                     };
                     onProgress?.(key, 'done', 100);
                 } catch (err) {
@@ -5443,127 +5555,8 @@ export const submitCorrectionResponse = async (
             }
         }
     }
-    
-    // 2. Prepare update payload
-    const updates: Record<string, any> = {};
-    updates.activeCorrectionToken = null;
-    updates.lastUpdated = new Date().toISOString();
-    
-    // Resolve form sections from targetData, request doc, or settings collection
-    let sectionsToUse: FormSection[] = targetData.originalFormSections || req.originalFormSections || [];
-    if (sectionsToUse.length === 0) {
-        try {
-            const secSnap = await getDoc(doc(db, 'settings', 'form_sections'));
-            if (secSnap.exists()) {
-                sectionsToUse = (secSnap.data().sections || []) as FormSection[];
-            }
-        } catch (_) {}
-    }
 
-    if (req.targetType === 'employee') {
-        // Update both 'profileData' and 'data' fields for consistency
-        for (const [key, value] of Object.entries(processedData)) {
-            updates[`profileData.${key}`] = value;
-            updates[`data.${key}`] = value;
-        }
-
-        const combinedProfile = { ...(targetData.profileData || targetData.data || {}), ...processedData };
-        if (sectionsToUse.length > 0) {
-            const updatedPAN = getApplicantPAN(combinedProfile, sectionsToUse);
-            const updatedAadhaar = getApplicantAadhaar(combinedProfile, sectionsToUse);
-            const updatedUAN = getApplicantUAN(combinedProfile, sectionsToUse);
-            const updatedPhone = getApplicantPhone(combinedProfile, sectionsToUse);
-
-            if (updatedPAN) updates.panNumber = updatedPAN;
-            if (updatedAadhaar) updates.aadhaarNumber = updatedAadhaar;
-            if (updatedUAN) updates.uanNumber = updatedUAN;
-            if (updatedPhone) updates.phoneNumber = updatedPhone;
-        }
-    } else {
-        // Pending submission updates 'formData' and 'data' (if data exists)
-        for (const [key, value] of Object.entries(processedData)) {
-            updates[`formData.${key}`] = value;
-            if (targetData.data) {
-                updates[`data.${key}`] = value;
-            }
-        }
-        
-        // Only update applicantName if an actual name field was modified in processedData
-        const combinedForm = { ...(targetData.formData || {}), ...processedData };
-        const nameFieldUpdated = Object.keys(processedData).some(k =>
-            /name|first_?name|last_?name|full_?name/i.test(k) ||
-            sectionsToUse.some((s: any) => s.fields?.some((f: any) => f.id === k && /name/i.test(f.label || '')))
-        );
-        if (sectionsToUse.length > 0 && nameFieldUpdated) {
-            const newName = getApplicantName(combinedForm, sectionsToUse);
-            if (newName && newName !== 'Unknown' && newName !== targetData.applicantName) {
-                updates.applicantName = newName;
-                updates.driveFolderName = `${req.targetId} - ${newName}`;
-            }
-        }
-
-        if (sectionsToUse.length > 0) {
-            // Re-extract updated identifiers
-            const updatedPAN = getApplicantPAN(combinedForm, sectionsToUse);
-            const updatedAadhaar = getApplicantAadhaar(combinedForm, sectionsToUse);
-            const updatedUAN = getApplicantUAN(combinedForm, sectionsToUse);
-            const updatedPhone = getApplicantPhone(combinedForm, sectionsToUse);
-
-            if (updatedPAN) updates.panNumber = updatedPAN;
-            if (updatedAadhaar) updates.aadhaarNumber = updatedAadhaar;
-            if (updatedUAN) updates.uanNumber = updatedUAN;
-            if (updatedPhone) updates.phoneNumber = updatedPhone;
-
-            // Automatically resolve and clear duplicate check matches for the updated fields
-            if (targetData.duplicateCheck && Array.isArray(targetData.duplicateCheck.matches)) {
-                const remainingMatches = targetData.duplicateCheck.matches.filter((m: any) => {
-                    const fieldName = (m.matchedField || '').toLowerCase();
-                    if (fieldName.includes('pan') && updatedPAN && updatedPAN.toUpperCase() !== m.matchedValue?.toUpperCase()) {
-                        return false;
-                    }
-                    if ((fieldName.includes('aadhaar') || fieldName.includes('aadhar')) && updatedAadhaar && updatedAadhaar !== m.matchedValue) {
-                        return false;
-                    }
-                    if ((fieldName.includes('phone') || fieldName.includes('mobile')) && updatedPhone && updatedPhone.slice(-10) !== m.matchedValue?.slice(-10)) {
-                        return false;
-                    }
-                    if (fieldName.includes('uan') && updatedUAN && updatedUAN !== m.matchedValue) {
-                        return false;
-                    }
-                    return true;
-                });
-
-                if (remainingMatches.length === 0) {
-                    updates.duplicateCheck = {
-                        isDuplicate: false,
-                        matches: []
-                    };
-                } else {
-                    updates.duplicateCheck = {
-                        ...targetData.duplicateCheck,
-                        isDuplicate: true,
-                        matches: remainingMatches
-                    };
-                }
-            }
-
-            // Re-evaluate duplicates if caller has permissions (otherwise safe fallback)
-            try {
-                const duplicateCheckResult = await checkApplicantDuplicates({
-                    aadhaar: updatedAadhaar || targetData.aadhaarNumber,
-                    pan: updatedPAN || targetData.panNumber,
-                    uan: updatedUAN || targetData.uanNumber,
-                    phone: updatedPhone || targetData.phoneNumber,
-                    currentSubId: req.targetId
-                });
-                updates.duplicateCheck = JSON.parse(JSON.stringify(duplicateCheckResult));
-            } catch (dupErr) {
-                log.warn("Non-fatal error re-checking duplicates on correction submission:", dupErr);
-            }
-        }
-    }
-    
-    // Perform update via secure Cloud Function (Admin SDK) to ensure server validation and audit trail (Finding 4)
+    // 2. Submit atomically via server-enforced Cloud Function (validation, duplicate re-check, paired doc sync)
     try {
         await submitCorrectionServerClient(requestId, sessionToken || '', processedData);
         log.log(`[submitCorrectionResponse] Successfully processed correction via submitCorrectionServerClient for ${requestId}`);

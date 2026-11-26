@@ -1,5 +1,6 @@
 const fs = require('fs');
 const path = require('path');
+const { pathToFileURL } = require('url');
 
 const EXCLUDE_DIRS = ['node_modules', '.git', 'dist', 'dist-admin', 'dist-employee', 'dist-main', 'dist-public', 'public', 'mobile-admin', 'mobile-employee'];
 const EXCLUDE_FILES = ['package-lock.json', 'snyk_report.json', 'temp_posts.js'];
@@ -153,8 +154,9 @@ if (findings.length === 0) {
     const displayFindings = findings.slice(0, 100);
     
     displayFindings.forEach((f, idx) => {
+        const absFileUrl = pathToFileURL(path.join(ROOT_DIR, f.file.replace(/^[\\/]+/, ''))).href;
         report += `### ${idx + 1}. [${f.type}] in \`${f.file}\`
-* **File Name & Line Number:** [${f.file}](file:///z:/UDF_SUBDOMAINS${f.file}#L${f.lineNum}) (Line ${f.lineNum})
+* **File Name & Line Number:** [${f.file}](${absFileUrl}#L${f.lineNum}) (Line ${f.lineNum})
 * **The Problem:** ${f.problem}
 * **The Impact:** ${f.impact}
 * **Code Snippet:** 

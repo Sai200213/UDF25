@@ -1,24 +1,39 @@
-/**
- * Platform detection utilities (web-only fallback).
- * Since Capacitor has been removed, all native app checks return false.
- */
+import { Capacitor } from '@capacitor/core';
 
+/**
+ * Platform detection utilities backed by @capacitor/core. (UDF-AUD-186)
+ */
 export const isNativeApp = (): boolean => {
-    return false;
+    try {
+        return Capacitor.isNativePlatform();
+    } catch {
+        return false;
+    }
 };
 
 export const isAndroid = (): boolean => {
-    return false;
+    try {
+        return Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'android';
+    } catch {
+        return false;
+    }
 };
 
 export const isIOS = (): boolean => {
-    return false;
+    try {
+        return Capacitor.isNativePlatform() && Capacitor.getPlatform() === 'ios';
+    } catch {
+        return false;
+    }
 };
 
 export const isWeb = (): boolean => {
-    return true;
+    return !isNativeApp();
 };
 
 export const initNativeAppStyles = (): void => {
-    // No-op in web-only target
+    if (typeof document === 'undefined' || !isNativeApp()) return;
+    document.body.classList.add('native-app');
+    if (isAndroid()) document.body.classList.add('native-android');
+    if (isIOS()) document.body.classList.add('native-ios');
 };

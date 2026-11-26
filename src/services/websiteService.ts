@@ -126,14 +126,42 @@ export const getWebsiteConfig = async (forceRefresh = false): Promise<WebsiteSer
     }
 };
 
+function stripUndefinedDeep<T>(value: T): T {
+    if (Array.isArray(value)) {
+        return value.filter(v => v !== undefined).map(v => stripUndefinedDeep(v)) as unknown as T;
+    }
+    if (value && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype) {
+        const entries = Object.entries(value)
+            .filter(([, v]) => v !== undefined)
+            .map(([k, v]) => [k, stripUndefinedDeep(v)]);
+        return Object.fromEntries(entries) as T;
+    }
+    return value;
+}
+
 export const updateWebsiteConfig = async (config: WebsiteServiceData): Promise<void> => {
+    if (config.contactEmail && config.contactEmail.trim()) {
+        const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+        if (!emailRegex.test(config.contactEmail.trim())) {
+            throw new Error('Invalid contact email format.');
+        }
+    }
+    if (config.services !== undefined) {
+        if (!Array.isArray(config.services)) {
+            throw new Error('Services configuration must be an array.');
+        }
+        config = {
+            ...config,
+            services: config.services
+                .filter(s => s && typeof s.title === 'string' && s.title.trim().length > 0)
+                .map(s => ({ ...s, title: s.title.trim(), description: (s.description || '').trim() }))
+        };
+    }
     const docRef = doc(db, 'settings', 'public_website');
-    // Strip undefined values to prevent Firestore serialization crashes and merge safely (UDF-AUD-405)
-    const cleanConfig = Object.fromEntries(
-        Object.entries(config).filter(([_, v]) => v !== undefined)
-    );
+    // Recursively strip undefined values to prevent Firestore serialization crashes and merge safely (UDF-AUD-405)
+    const cleanConfig = stripUndefinedDeep(config);
     await setDoc(docRef, cleanConfig, { merge: true });
-    cachedWebsiteConfig = { ...cachedWebsiteConfig, ...config };
+    cachedWebsiteConfig = { ...(cachedWebsiteConfig || DEFAULT_CONFIG), ...(cleanConfig as WebsiteServiceData) };
     cachedConfigTimestamp = Date.now();
     await logSystemAction('UPDATE', 'SETTINGS', 'Updated public website CMS configuration & contact settings');
 };

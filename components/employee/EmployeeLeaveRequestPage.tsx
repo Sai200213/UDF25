@@ -21,8 +21,8 @@ interface EmployeeLeaveRequestPageProps {
 }
 
 const EmployeeLeaveRequestPage: React.FC<EmployeeLeaveRequestPageProps> = ({ 
-  employeeId, existingRequests, onSubmitRequest, roles, workflowConfigs, leaveBalances = [], leavePolicy,
-  activeAssignments = [], sites = [], currentSiteId
+  employeeId, existingRequests, onSubmitRequest, roles, workflowConfigs, leaveBalances = [] as LeaveBalance[], leavePolicy,
+  activeAssignments = [] as any[], sites = [] as any[], currentSiteId
 }) => {
   const [leaveType, setLeaveType] = useState<string>('');
   const [selectedSiteId, setSelectedSiteId] = useState('');

@@ -2,8 +2,7 @@ import React, { useEffect, useState } from 'react';
 import PublicHeader from './common/PublicHeader';
 import PublicFooter from './common/PublicFooter';
 import { getWebsiteConfig, WebsiteServiceData } from '../src/services/websiteService';
-import { Shield, Eye, Users, ShieldCheck, Award, Heart, CheckCircle2 } from 'lucide-react';
-import AdSenseUnit from './common/AdSenseUnit';
+import { Shield, Eye, Users, ShieldCheck, Award, Heart, CheckCircle2, PawPrint, Car, Calendar, Cpu } from 'lucide-react';
 
 const ServicesPage: React.FC = () => {
     const [config, setConfig] = useState<WebsiteServiceData | null>(null);
@@ -43,6 +42,16 @@ const ServicesPage: React.FC = () => {
                 return <ShieldCheck className="h-8 w-8 text-blue-600" />;
             case 'Award':
                 return <Award className="h-8 w-8 text-blue-600" />;
+            case 'Heart':
+                return <Heart className="h-8 w-8 text-blue-600" />;
+            case 'PawPrint':
+                return <PawPrint className="h-8 w-8 text-blue-600" />;
+            case 'Car':
+                return <Car className="h-8 w-8 text-blue-600" />;
+            case 'Calendar':
+                return <Calendar className="h-8 w-8 text-blue-600" />;
+            case 'Cpu':
+                return <Cpu className="h-8 w-8 text-blue-600" />;
             default:
                 return <Shield className="h-8 w-8 text-blue-600" />;
         }
@@ -78,11 +87,7 @@ const ServicesPage: React.FC = () => {
 
             {/* Services Grid Content */}
             <div className="flex-1 max-w-6xl mx-auto px-4 py-16 w-full">
-                <div className="my-4 max-w-6xl mx-auto">
-                    <AdSenseUnit slot="5555555555" format="horizontal" />
-                </div>
-
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-8 mt-8">
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-8 mt-4">
                     {services.map((service) => (
                         <div
                             key={service.id}

@@ -47,7 +47,7 @@ export const subscribeToNotifications = (
     const targets = Array.from(new Set([userId, roleId ? `ROLE:${roleId}` : '', portalId || ''].filter(Boolean)));
 
     const unsubs: (() => void)[] = [];
-    const notifMap = new Map<string, Notification>();
+    const targetMaps = new Map<string, Map<string, Notification>>();
 
     targets.forEach(target => {
         const q = query(
@@ -58,6 +58,7 @@ export const subscribeToNotifications = (
         );
 
         const unsub = onSnapshot(q, (snap) => {
+            const perTarget = new Map<string, Notification>();
             snap.forEach(docSnap => {
                 const data = docSnap.data();
                 let timeVal = data.timestamp;
@@ -68,20 +69,22 @@ export const subscribeToNotifications = (
                         timeVal = data.createdAt;
                     }
                 }
-                notifMap.set(docSnap.id, {
+                perTarget.set(docSnap.id, {
                     id: docSnap.id,
                     ...data,
                     timestamp: timeVal || new Date().toISOString()
                 } as Notification);
             });
 
-            snap.docChanges().forEach(change => {
-                if (change.type === 'removed') {
-                    notifMap.delete(change.doc.id);
-                }
+            // Rebuild strictly per-target map so removals/changes on one query never clobber another listener (UDF-AUD-409)
+            targetMaps.set(target, perTarget);
+
+            const merged = new Map<string, Notification>();
+            targetMaps.forEach((subMap) => {
+                subMap.forEach((val, key) => merged.set(key, val));
             });
 
-            const notifs = Array.from(notifMap.values()).slice(0, 100);
+            const notifs = Array.from(merged.values()).slice(0, 100);
             notifs.sort((a, b) => {
                 const timeA = new Date(a.timestamp || 0).getTime();
                 const timeB = new Date(b.timestamp || 0).getTime();

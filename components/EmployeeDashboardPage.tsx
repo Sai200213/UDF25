@@ -712,7 +712,7 @@ const EmployeeDashboardPage: React.FC<EmployeeDashboardPageProps> = (props) => {
       <main className="flex-1 p-6 lg:p-8 overflow-y-auto bg-gray-50/50 custom-scrollbar">
         <div className="max-w-7xl mx-auto">
           {(() => {
-            const breadcrumbs: { label: string; path?: string; active?: boolean }[] = [{ label: 'Employee', path: '/employee' }];
+            const breadcrumbs: { label: string; path?: string; active?: boolean }[] = [{ label: 'Employee', path: AppView.EMPLOYEE_DASHBOARD }];
             const activeNavItem = navItems.find(item => item.view === activeView);
             if (activeNavItem && activeView !== AppView.EMPLOYEE_DASHBOARD) {
               breadcrumbs.push({ label: activeNavItem.label, active: true });

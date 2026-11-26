@@ -4,15 +4,18 @@ import PublicHeader from './common/PublicHeader';
 import PublicFooter from './common/PublicFooter';
 import { getWebsiteConfig, WebsiteServiceData } from '../src/services/websiteService';
 import { getOpenVacancies } from '../src/services/vacancyService';
-import { Vacancy } from '../types';
+import { getSites } from '../src/services/siteService';
+import { defaultFormSections } from '../src/constants/defaults';
+import { buildVacancyApplyUrl } from '../src/utils/vacancyUtils';
+import { Vacancy, Site } from '../types';
 import { Briefcase, MapPin, DollarSign, Clock, CheckCircle2, ChevronRight, Search, ChevronDown, ChevronUp } from 'lucide-react';
-import AdSenseUnit from './common/AdSenseUnit';
 import SEOHead from '../src/components/common/SEOHead';
 
 const CareersPage: React.FC = () => {
     const navigate = useNavigate();
     const [config, setConfig] = useState<WebsiteServiceData | null>(null);
     const [vacancies, setVacancies] = useState<Vacancy[]>([]);
+    const [sites, setSites] = useState<Site[]>([]);
     const [loading, setLoading] = useState(true);
     const [searchQuery, setSearchQuery] = useState('');
     const [expandedVacancy, setExpandedVacancy] = useState<string | null>(null);
@@ -22,12 +25,14 @@ const CareersPage: React.FC = () => {
 
         const loadData = async () => {
             try {
-                const [webConfig, openVacancies] = await Promise.all([
+                const [webConfig, openVacancies, sitesData] = await Promise.all([
                     getWebsiteConfig(),
-                    getOpenVacancies()
+                    getOpenVacancies(),
+                    getSites().catch(() => [])
                 ]);
                 setConfig(webConfig);
                 setVacancies(openVacancies);
+                setSites(sitesData);
             } catch (err) {
                 console.error("Failed to load careers page data", err);
             } finally {
@@ -46,8 +51,7 @@ const CareersPage: React.FC = () => {
     });
 
     const handleApply = (vacancy: Vacancy) => {
-        const role = (vacancy as any).designation || vacancy.title;
-        navigate(`/join?siteId=${encodeURIComponent(vacancy.siteId)}&role=${encodeURIComponent(role)}`);
+        navigate(buildVacancyApplyUrl(vacancy, sites, defaultFormSections));
     };
 
     if (loading) {
@@ -86,10 +90,6 @@ const CareersPage: React.FC = () => {
 
             {/* Careers Main Area - Split layout like Contact page */}
             <div className="flex-1 max-w-6xl mx-auto px-4 py-12 w-full">
-                <div className="my-4 max-w-6xl mx-auto">
-                    <AdSenseUnit slot="6666666666" format="horizontal" />
-                </div>
-
                 <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 mt-8">
                     {/* Left Column: Pitch & Benefits */}
                     <div className="lg:col-span-5 space-y-6">

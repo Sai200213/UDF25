@@ -145,8 +145,17 @@ const EmployeeEngagementHub: React.FC<EmployeeEngagementHubProps> = ({ authUser,
         setSubmittingComplaint(true);
         setComplaintStatus('idle');
         try {
-            const empSiteId = employeeData?.currentSiteId || (employeeData as any)?.siteId || '';
-            const empSiteName = (employeeData as any)?.siteName || '';
+            const empSiteId = employeeData?.currentSiteId
+                || (employeeData as any)?.siteId
+                || (employeeData as any)?.profileData?.siteId
+                || (employeeData as any)?.profileData?.['52ae217b-2602-4337-a1cd-a1f9bd36a4b0']
+                || (employeeData as any)?.formData?.['52ae217b-2602-4337-a1cd-a1f9bd36a4b0']
+                || (employeeData as any)?.data?.['52ae217b-2602-4337-a1cd-a1f9bd36a4b0']
+                || '';
+            const empSiteName = (employeeData as any)?.siteName
+                || (employeeData as any)?.profileData?.siteName
+                || (employeeData as any)?.profileData?.['Unit or Facility']
+                || '';
             const success = await submitComplaint(userId, userName, complaintText, 'normal', empSiteId, empSiteName);
             if (success) {
                 setComplaintStatus('success');

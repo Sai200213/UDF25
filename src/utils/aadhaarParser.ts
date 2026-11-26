@@ -23,6 +23,7 @@ export const extractTextFromPDF = async (file: File, password?: string): Promise
     return new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = async () => {
+            let pdf: any = null;
             try {
                 const typedarray = new Uint8Array(reader.result as ArrayBuffer);
 
@@ -31,7 +32,7 @@ export const extractTextFromPDF = async (file: File, password?: string): Promise
                     password: password || '',
                 });
 
-                const pdf = await loadingTask.promise;
+                pdf = await loadingTask.promise;
                 let fullText = '';
 
                 for (let i = 1; i <= pdf.numPages; i++) {
@@ -48,6 +49,8 @@ export const extractTextFromPDF = async (file: File, password?: string): Promise
                 } else {
                     reject(error);
                 }
+            } finally {
+                await pdf?.destroy?.().catch(() => {});
             }
         };
         reader.onerror = (error) => reject(error);
@@ -139,11 +142,11 @@ export const parseAadhaarText = (text: string): AadhaarDetails => {
     }
 
     // 8. Address
-    // Regex for Address block often ending with pincode
-    const addressRegex = /Address[:\s]+([\s\S]*?)(?=\d{6})[ \d{6}]*/i;
-    const addressMatch = text.match(addressRegex);
+    // Match Address block ending at a valid 6-digit Indian pincode boundary (UDF-AUD-168)
+    const addressRegex = /Address\s*[:\-]?\s*([\s\S]*?\b[1-9]\d{5}\b)(?=[\s,.\-]*(?:\n|$|Mobile|Phone|VID|Your|Download))/i;
+    const addressMatch = text.match(addressRegex) || text.match(/Address\s*[:\-]?\s*([\s\S]*?)\b[1-9]\d{5}\b/i);
     if (addressMatch) {
-        let rawAddr = addressMatch[1].replace(/\n/g, ', ').trim();
+        let rawAddr = addressMatch[1].replace(/\b[1-9]\d{5}\b\s*$/, '').replace(/\n/g, ', ').trim();
 
         // Remove S/O, C/O, W/O and the Name from the start of the address
         // The address in Aadhaar often starts with "S/O : <Name> ," or similar.
@@ -319,74 +322,78 @@ export const removePdfPassword = async (file: File, password?: string): Promise<
         throw error;
     }
 
-    // Step 2: Check if PDF is actually encrypted by trying to detect encryption markers
-    // If pdfjs opened it without a password and it's not encrypted, just try pdf-lib direct copy
-    if (!password) {
-        try {
-            const { PDFDocument } = await import('pdf-lib');
-            const srcDoc = await PDFDocument.load(arrayBuffer);
-            const newDoc = await PDFDocument.create();
-            const copiedPages = await newDoc.copyPages(srcDoc, srcDoc.getPageIndices());
-            copiedPages.forEach(p => newDoc.addPage(p));
-            const savedBytes = await newDoc.save();
-            log.log("--- DEBUG: PDF was not encrypted. Direct copy succeeded.");
-            return new File([savedBytes as BlobPart], file.name, { type: 'application/pdf' });
-        } catch {
-            // pdf-lib couldn't handle it, fall through to rasterization
-            log.log("--- DEBUG: pdf-lib direct copy failed, using rasterization instead.");
-        }
-    }
-
-    // Step 3: Rasterize - render each page to canvas, embed as images in new PDF
-    // This is the "print to PDF" equivalent - guaranteed to strip ALL encryption
-    const { PDFDocument } = await import('pdf-lib');
-    const newPdfDoc = await PDFDocument.create();
-
-    for (let i = 1; i <= pdf.numPages; i++) {
-        const page = await pdf.getPage(i);
-        // Use scale 2.5 for high quality (Aadhaar PDFs are typically A4, this gives ~600 DPI equivalent)
-        const viewport = page.getViewport({ scale: 2.5 });
-
-        const canvas = document.createElement('canvas');
-        const context = canvas.getContext('2d');
-
-        if (!context) {
-            throw new Error('Could not create canvas context');
+    try {
+        // Step 2: Check if PDF is actually encrypted by trying to detect encryption markers
+        // If pdfjs opened it without a password and it's not encrypted, just try pdf-lib direct copy
+        if (!password) {
+            try {
+                const { PDFDocument } = await import('pdf-lib');
+                const srcDoc = await PDFDocument.load(arrayBuffer);
+                const newDoc = await PDFDocument.create();
+                const copiedPages = await newDoc.copyPages(srcDoc, srcDoc.getPageIndices());
+                copiedPages.forEach(p => newDoc.addPage(p));
+                const savedBytes = await newDoc.save();
+                log.log("--- DEBUG: PDF was not encrypted. Direct copy succeeded.");
+                return new File([savedBytes as BlobPart], file.name, { type: 'application/pdf' });
+            } catch {
+                // pdf-lib couldn't handle it, fall through to rasterization
+                log.log("--- DEBUG: pdf-lib direct copy failed, using rasterization instead.");
+            }
         }
 
-        canvas.width = viewport.width;
-        canvas.height = viewport.height;
+        // Step 3: Rasterize - render each page to canvas, embed as images in new PDF
+        // This is the "print to PDF" equivalent - guaranteed to strip ALL encryption
+        const { PDFDocument } = await import('pdf-lib');
+        const newPdfDoc = await PDFDocument.create();
 
-        await page.render({
-            canvasContext: context,
-            viewport: viewport,
-        }).promise;
+        for (let i = 1; i <= pdf.numPages; i++) {
+            const page = await pdf.getPage(i);
+            // Use scale 2.5 for high quality (Aadhaar PDFs are typically A4, this gives ~600 DPI equivalent)
+            const viewport = page.getViewport({ scale: 2.5 });
 
-        // Convert canvas to JPEG with high quality
-        const imgDataUrl = canvas.toDataURL('image/jpeg', 0.92);
-        const jpgImage = await newPdfDoc.embedJpg(imgDataUrl);
+            const canvas = document.createElement('canvas');
+            const context = canvas.getContext('2d');
 
-        // Calculate page dimensions to match original aspect ratio
-        // Scale back down: the image is at 2.5x, original viewport at scale 1.0
-        const origViewport = page.getViewport({ scale: 1.0 });
-        const newPage = newPdfDoc.addPage([origViewport.width, origViewport.height]);
+            if (!context) {
+                throw new Error('Could not create canvas context');
+            }
 
-        newPage.drawImage(jpgImage, {
-            x: 0,
-            y: 0,
-            width: origViewport.width,
-            height: origViewport.height,
-        });
+            canvas.width = viewport.width;
+            canvas.height = viewport.height;
 
-        // Clean up canvas
-        canvas.width = 0;
-        canvas.height = 0;
+            await page.render({
+                canvasContext: context,
+                viewport: viewport,
+            }).promise;
+
+            // Convert canvas to JPEG with high quality
+            const imgDataUrl = canvas.toDataURL('image/jpeg', 0.92);
+            const jpgImage = await newPdfDoc.embedJpg(imgDataUrl);
+
+            // Calculate page dimensions to match original aspect ratio
+            // Scale back down: the image is at 2.5x, original viewport at scale 1.0
+            const origViewport = page.getViewport({ scale: 1.0 });
+            const newPage = newPdfDoc.addPage([origViewport.width, origViewport.height]);
+
+            newPage.drawImage(jpgImage, {
+                x: 0,
+                y: 0,
+                width: origViewport.width,
+                height: origViewport.height,
+            });
+
+            // Clean up canvas
+            canvas.width = 0;
+            canvas.height = 0;
+        }
+
+        const savedBytes = await newPdfDoc.save();
+        log.log("--- DEBUG: Successfully created unlocked PDF via rasterization! Size:", savedBytes.byteLength, "bytes");
+
+        return new File([savedBytes as BlobPart], file.name, { type: 'application/pdf' });
+    } finally {
+        await pdf?.destroy?.().catch(() => {});
     }
-
-    const savedBytes = await newPdfDoc.save();
-    log.log("--- DEBUG: Successfully created unlocked PDF via rasterization! Size:", savedBytes.byteLength, "bytes");
-
-    return new File([savedBytes as BlobPart], file.name, { type: 'application/pdf' });
 };
 
 

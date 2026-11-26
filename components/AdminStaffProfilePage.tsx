@@ -36,7 +36,12 @@ const AdminStaffProfilePage: React.FC<AdminStaffProfilePageProps> = ({
 
   const hasPermission = (p: Permission) => {
     if (isSuperAdmin) return true;
-    return userRole?.permissions.includes(p) || false;
+    if (userRole?.isDisabled === true) return false;
+    const overrides = (authUser as any)?.permissionOverrides;
+    if (overrides && overrides[p] !== undefined) {
+      return Boolean(overrides[p]);
+    }
+    return userRole?.permissions?.includes(p) || false;
   };
 
   // BUG-A56-02: Read real-time site headcounts from master employees collection
@@ -78,7 +83,7 @@ const AdminStaffProfilePage: React.FC<AdminStaffProfilePageProps> = ({
     const fieldOfficers = staffUsers.filter(s => {
       if (s.isDisabled === true || (s as any).isActive === false) return false;
       const role = roles.find(r => r.id === s.roleId);
-      return role?.name.toLowerCase().includes('field officer') || role?.id === 'role-field-officer';
+      return role?.name?.toLowerCase().includes('field officer') || role?.id === 'role-field-officer';
     });
 
     return fieldOfficers.map(fo => {
@@ -157,7 +162,7 @@ const AdminStaffProfilePage: React.FC<AdminStaffProfilePageProps> = ({
                   <div className="flex justify-between items-center mb-3">
                     <div className="flex items-center">
                       <div className="w-10 h-10 bg-indigo-100 text-indigo-600 rounded-full flex items-center justify-center font-bold mr-3">
-                        {fo.name.charAt(0)}
+                        {(fo.name || 'S').charAt(0)}
                       </div>
                       <div>
                         <p className="text-sm font-bold text-gray-800">{fo.name}</p>

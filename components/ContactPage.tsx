@@ -3,10 +3,9 @@ import { useNavigate } from 'react-router-dom';
 import PublicHeader from './common/PublicHeader';
 import PublicFooter from './common/PublicFooter';
 import { Mail, Phone, MapPin, Clock, ArrowLeft, Send, CheckCircle } from 'lucide-react';
-import { db } from '../src/firebase/config';
-import { collection, addDoc, serverTimestamp } from 'firebase/firestore';
+import { functions } from '../src/firebase/config';
+import { httpsCallable } from 'firebase/functions';
 import { getWebsiteConfig, WebsiteServiceData } from '../src/services/websiteService';
-import AdSenseUnit from './common/AdSenseUnit';
 import SEOHead from '../src/components/common/SEOHead';
 
 const ContactPage: React.FC = () => {
@@ -87,14 +86,14 @@ const ContactPage: React.FC = () => {
 
         setSubmitting(true);
         try {
-            await addDoc(collection(db, 'contact_messages'), {
+            const submitFn = httpsCallable(functions, 'submitContactInquiryServer');
+            await submitFn({
                 name: trimmedName,
                 email: trimmedEmail,
                 phone: trimmedPhone,
                 subject,
                 message: trimmedMessage,
-                honeypot: '',
-                timestamp: serverTimestamp()
+                honeypot
             });
             setSubmitted(true);
             setName('');
@@ -148,10 +147,6 @@ const ContactPage: React.FC = () => {
                     <ArrowLeft className="mr-1.5 h-4 w-4 transform group-hover:-translate-x-1 transition-transform" />
                     Back to Homepage
                 </button>
-
-                <div className="my-8 max-w-6xl mx-auto">
-                    <AdSenseUnit slot="4444444444" format="horizontal" />
-                </div>
 
                 <div className="grid grid-cols-1 grid-cols-1 lg:grid-cols-12 gap-8">
                     {/* Left Column: Contact Cards */}

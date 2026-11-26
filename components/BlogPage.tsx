@@ -19,7 +19,6 @@ import {
     ShieldCheck,
     Award
 } from 'lucide-react';
-import AdSenseUnit from './common/AdSenseUnit';
 import PublicHeader from './common/PublicHeader';
 import { sanitizeHtml } from '../src/utils/sanitizeHtml';
 import PublicFooter from './common/PublicFooter';
@@ -28,7 +27,11 @@ import SEOHead from '../src/components/common/SEOHead';
 import { getBlogPosts, BlogPost } from '../src/services/blogService';
 import { getWebsiteConfig, WebsiteServiceData } from '../src/services/websiteService';
 import { getOpenVacancies } from '../src/services/vacancyService';
-import { Vacancy, UserType } from '../types';
+import { getSites } from '../src/services/siteService';
+import { getPublicStats } from '../src/services/statsService';
+import { defaultFormSections } from '../src/constants/defaults';
+import { buildVacancyApplyUrl } from '../src/utils/vacancyUtils';
+import { Vacancy, UserType, Site } from '../types';
 import { useAuth } from '../src/context/AuthContext';
 
 const getFormattedImageUrl = (url?: string) => {
@@ -46,6 +49,8 @@ const BlogPage: React.FC = () => {
     const [posts, setPosts] = useState<BlogPost[]>([]);
     const [config, setConfig] = useState<WebsiteServiceData | null>(null);
     const [vacancies, setVacancies] = useState<Vacancy[]>([]);
+    const [sites, setSites] = useState<Site[]>([]);
+    const [liveEmployeeCount, setLiveEmployeeCount] = useState<number>(0);
     const [expandedRole, setExpandedRole] = useState<string | null>(null);
     const [loading, setLoading] = useState(true);
     const [selectedPost, setSelectedPost] = useState<BlogPost | null>(null);
@@ -78,14 +83,18 @@ const BlogPage: React.FC = () => {
 
     const loadData = async () => {
         try {
-            const [postsData, configData, vacancyData] = await Promise.all([
+            const [postsData, configData, vacancyData, sitesData, statsData] = await Promise.all([
                 getBlogPosts(),
                 getWebsiteConfig(),
-                getOpenVacancies()
+                getOpenVacancies(),
+                getSites().catch(() => []),
+                getPublicStats().catch(() => ({ totalEmployees: 0, lastUpdated: '' }))
             ]);
             setPosts(postsData);
             setConfig(configData);
             setVacancies(vacancyData);
+            setSites(sitesData);
+            setLiveEmployeeCount(Number(statsData?.totalEmployees || 0));
         } catch (err) {
             console.error("Failed to load homepage data", err);
         } finally {
@@ -107,8 +116,7 @@ const BlogPage: React.FC = () => {
     };
 
     const handleApply = (vacancy: Vacancy) => {
-        const role = (vacancy as any).designation || vacancy.title;
-        navigate(`/join?siteId=${encodeURIComponent(vacancy.siteId)}&role=${encodeURIComponent(role)}`);
+        navigate(buildVacancyApplyUrl(vacancy, sites, defaultFormSections));
     };
 
 
@@ -182,24 +190,23 @@ const BlogPage: React.FC = () => {
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-6 w-full max-w-3xl border-t border-white/10 pt-8 mt-4 text-center">
                         <div>
                             <span className="text-3xl md:text-4xl font-black text-blue-400 block">
-                                {config?.aboutActiveOfficersCount ? `${config.aboutActiveOfficersCount.toLocaleString()}+` : '15,000+'}
+                                {config?.aboutActiveOfficersCount
+                                    ? `${config.aboutActiveOfficersCount.toLocaleString()}+`
+                                    : (liveEmployeeCount > 0 ? `${liveEmployeeCount.toLocaleString()}+` : 'Verified Force')}
                             </span>
                             <span className="text-xs md:text-sm text-slate-400 font-bold uppercase tracking-wider">Active Employees</span>
                         </div>
                         <div>
                             <span className="text-3xl md:text-4xl font-black text-blue-400 block">
-                                {config?.aboutSecuredSitesCount ? `${config.aboutSecuredSitesCount.toLocaleString()}+` : '800+'}
+                                {config?.aboutSecuredSitesCount
+                                    ? `${config.aboutSecuredSitesCount.toLocaleString()}+`
+                                    : (sites.filter(s => s.status === 'Active').length > 0 ? `${sites.filter(s => s.status === 'Active').length}+` : 'Pan-India')}
                             </span>
                             <span className="text-xs md:text-sm text-slate-400 font-bold uppercase tracking-wider">Client Sites</span>
                         </div>
                     </div>
 
                 </div>
-            </div>
-
-            {/* Ad Space */}
-            <div className="my-8 max-w-6xl mx-auto px-4 w-full">
-                <AdSenseUnit slot="1111111111" format="horizontal" />
             </div>
 
             {/* About Us Section */}
@@ -234,13 +241,17 @@ const BlogPage: React.FC = () => {
                             <div className="grid grid-cols-2 gap-6 border-t border-blue-500/30 pt-6">
                                 <div>
                                     <span className="text-3xl font-extrabold text-white block">
-                                        {config?.aboutActiveOfficersCount ? `${config.aboutActiveOfficersCount.toLocaleString()}+` : '15,000+'}
+                                        {config?.aboutActiveOfficersCount
+                                            ? `${config.aboutActiveOfficersCount.toLocaleString()}+`
+                                            : (liveEmployeeCount > 0 ? `${liveEmployeeCount.toLocaleString()}+` : 'Verified Force')}
                                     </span>
                                     <span className="text-xs text-blue-200">Active Employees</span>
                                 </div>
                                 <div>
                                     <span className="text-3xl font-extrabold text-white block">
-                                        {config?.aboutSecuredSitesCount ? `${config.aboutSecuredSitesCount.toLocaleString()}+` : '800+'}
+                                        {config?.aboutSecuredSitesCount
+                                            ? `${config.aboutSecuredSitesCount.toLocaleString()}+`
+                                            : (sites.filter(s => s.status === 'Active').length > 0 ? `${sites.filter(s => s.status === 'Active').length}+` : 'Pan-India')}
                                     </span>
                                     <span className="text-xs text-blue-200">Secured Locations</span>
                                 </div>
@@ -375,7 +386,7 @@ const BlogPage: React.FC = () => {
                                 <p className="text-xs text-slate-500 mt-1">We are currently fully staffed. Check back soon for new opportunities!</p>
                             </div>
                         ) : (
-                            Object.entries(groupedVacancies).map(([title, roleVacancies]: [string, Vacancy[]]) => (
+                            (Object.entries(groupedVacancies) as [string, Vacancy[]][]).map(([title, roleVacancies]) => (
                                 <div key={title} className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-sm hover:shadow-md transition-shadow">
                                     {/* Accordion Header */}
                                     <div
@@ -417,11 +428,11 @@ const BlogPage: React.FC = () => {
                                                     </div>
 
                                                     <div className="flex items-center gap-2">
-                                                        {vacancy.googleMapsLink && (
+                                                        {vacancy.googleMapsLink && /^https?:\/\//i.test(vacancy.googleMapsLink.trim()) && (
                                                             <a
-                                                                href={vacancy.googleMapsLink}
+                                                                href={vacancy.googleMapsLink.trim()}
                                                                 target="_blank"
-                                                                rel="noreferrer"
+                                                                rel="noopener noreferrer"
                                                                 className="p-2 text-slate-500 hover:text-blue-600 bg-slate-100 hover:bg-blue-50 rounded-xl transition-colors"
                                                                 title="View on Maps"
                                                             >
@@ -548,10 +559,6 @@ const BlogPage: React.FC = () => {
                                     />
                                 </div>
                             )}
-
-                            <div className="my-4">
-                                <AdSenseUnit slot="3333333333" format="auto" />
-                            </div>
 
                             <div 
                                 className="prose prose-slate prose-sm sm:prose-base max-w-none text-slate-600 leading-relaxed"

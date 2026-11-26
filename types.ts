@@ -79,6 +79,7 @@ export enum Permission {
   DELETE_EMPLOYEE = 'DELETE_EMPLOYEE',
   DELETE_SUBMISSION = 'DELETE_SUBMISSION', 
   VIEW_AUDIT_LOGS = 'VIEW_AUDIT_LOGS',
+  SYSTEM_SYNC_DRIVE_SHEETS = 'SYSTEM_SYNC_DRIVE_SHEETS',
 
   // Tier 2: Granular Onboarding Submissions (New Joiners)
   SUBMISSIONS_VIEW = 'SUBMISSIONS_VIEW',
@@ -155,6 +156,7 @@ export enum Permission {
 
   // Tier 6.5: Recruitment & Referral Invites
   INVITES_VIEW = 'INVITES_VIEW',
+  INVITES_VIEW_SCOPE_ALL = 'INVITES_VIEW_SCOPE_ALL',
   INVITES_VIEW_ALL = 'INVITES_VIEW_ALL',
   INVITES_CREATE = 'INVITES_CREATE',
   INVITES_MANAGE = 'INVITES_MANAGE',
@@ -422,6 +424,7 @@ export interface User {
   allowedPrefillFieldIds?: string[];
   isDefaultPassword?: boolean;
   needsPasswordSetup?: boolean;
+  mustChangePassword?: boolean;
 }
 
 export interface ApprovalHistoryEntry {

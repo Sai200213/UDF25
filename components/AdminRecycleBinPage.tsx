@@ -118,6 +118,16 @@ const AdminRecycleBinPage: React.FC<AdminRecycleBinPageProps> = ({
     return () => unsubscribe();
   }, []);
 
+  const getItemSiteIds = (item: RecycleBinItem): string[] => {
+    return Array.from(new Set([
+      item.metadata?.siteId,
+      item.data?.currentSiteId,
+      item.data?.siteId,
+      ...(item.itemType === 'SITE' ? [item.originalId, item.data?.id] : []),
+      ...(Array.isArray(item.data?.assignedSiteIds) ? item.data.assignedSiteIds : [])
+    ].filter(Boolean).map(String)));
+  };
+
   // Filtered Items
   const filteredItems = useMemo(() => {
     return items.filter(item => {
@@ -125,11 +135,11 @@ const AdminRecycleBinPage: React.FC<AdminRecycleBinPageProps> = ({
       if (selectedType !== 'ALL' && item.itemType !== selectedType) {
         return false;
       }
-      // Site Scoping check for site-scoped supervisors (UDF-AUD-295, UDF-AUD-447)
+      // Fail-closed Site Scoping check for site-scoped supervisors (UDF-AUD-295)
       if (!hasGlobalView) {
         if (!allowedSiteIds || allowedSiteIds.length === 0) return false;
-        const itemSiteId = item.metadata?.siteId || item.data?.currentSiteId || item.data?.siteId || '';
-        if (!itemSiteId || !allowedSiteIds.includes(itemSiteId)) {
+        const itemSiteIds = getItemSiteIds(item);
+        if (itemSiteIds.length === 0 || !itemSiteIds.some(id => allowedSiteIds.includes(id))) {
           return false;
         }
       }
@@ -148,15 +158,28 @@ const AdminRecycleBinPage: React.FC<AdminRecycleBinPageProps> = ({
     });
   }, [items, selectedType, searchQuery, hasGlobalView, allowedSiteIds]);
 
-  // Statistics
+  // Statistics (computed over site-scoped visible items so restricted staff don't see org-wide counts)
   const stats = useMemo(() => {
-    const total = items.length;
-    const sites = items.filter(i => i.itemType === 'SITE').length;
-    const staff = items.filter(i => i.itemType === 'STAFF').length;
-    const employees = items.filter(i => i.itemType === 'EMPLOYEE').length;
+    const scopedItems = hasGlobalView
+      ? items
+      : items.filter(item => {
+          if (!allowedSiteIds || allowedSiteIds.length === 0) return false;
+          const itemSiteIds = getItemSiteIds(item);
+          return itemSiteIds.some(id => allowedSiteIds.includes(id));
+        });
+    const total = scopedItems.length;
+    const sites = scopedItems.filter(i => i.itemType === 'SITE').length;
+    const staff = scopedItems.filter(i => i.itemType === 'STAFF').length;
+    const employees = scopedItems.filter(i => i.itemType === 'EMPLOYEE').length;
     const others = total - (sites + staff + employees);
     return { total, sites, staff, employees, others };
-  }, [items]);
+  }, [items, hasGlobalView, allowedSiteIds]);
+
+  useEffect(() => {
+    if (selectedType === 'EMPLOYEE' && stats.employees === 0) {
+      setSelectedType('ALL');
+    }
+  }, [selectedType, stats.employees]);
 
   // Handle Restore
   const executeRestore = async (item: RecycleBinItem, restoreSiteLinks = true) => {
@@ -234,7 +257,7 @@ const AdminRecycleBinPage: React.FC<AdminRecycleBinPageProps> = ({
             <Trash2 size={22} className="text-rose-600" /> Recycle Bin & Universal Undo Vault
           </h2>
           <p className="text-xs text-gray-500 mt-0.5">
-            Recover deleted client sites, staff accounts, employees, submissions, and referral links within 30 days.
+            Recover deleted client sites, staff accounts, submissions, roles, and referral links within 30 days. Deleted employees are managed in Master Employee List → Recycle Bin.
           </p>
         </div>
 
@@ -251,7 +274,7 @@ const AdminRecycleBinPage: React.FC<AdminRecycleBinPageProps> = ({
       </div>
 
       {/* 2. Key Metrics Cards */}
-      <div className="grid grid-cols-2 sm:grid-cols-4 gap-4">
+      <div className={stats.employees > 0 ? 'grid grid-cols-2 sm:grid-cols-4 gap-4' : 'grid grid-cols-1 sm:grid-cols-3 gap-4'}>
         <div className="bg-white p-4 rounded-xl border border-gray-200 shadow-xs flex items-center justify-between">
           <div>
             <p className="text-xs font-semibold text-gray-500 uppercase tracking-wide">Total in Trash</p>
@@ -282,15 +305,17 @@ const AdminRecycleBinPage: React.FC<AdminRecycleBinPageProps> = ({
           </div>
         </div>
 
-        <div className="bg-white p-4 rounded-xl border border-gray-200 shadow-xs flex items-center justify-between">
-          <div>
-            <p className="text-xs font-semibold text-gray-500 uppercase tracking-wide">Deleted Employees</p>
-            <p className="text-2xl font-black text-emerald-900 mt-1">{stats.employees}</p>
+        {stats.employees > 0 && (
+          <div className="bg-white p-4 rounded-xl border border-gray-200 shadow-xs flex items-center justify-between">
+            <div>
+              <p className="text-xs font-semibold text-gray-500 uppercase tracking-wide">Deleted Employees</p>
+              <p className="text-2xl font-black text-emerald-900 mt-1">{stats.employees}</p>
+            </div>
+            <div className="w-10 h-10 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center font-bold">
+              <Users size={20} />
+            </div>
           </div>
-          <div className="w-10 h-10 rounded-lg bg-emerald-50 text-emerald-600 flex items-center justify-center font-bold">
-            <Users size={20} />
-          </div>
-        </div>
+        )}
       </div>
 
       {/* 3. Search and Type Filter Bar */}
@@ -313,10 +338,12 @@ const AdminRecycleBinPage: React.FC<AdminRecycleBinPageProps> = ({
             { id: 'ALL', label: 'All Items' },
             { id: 'SITE', label: 'Sites' },
             { id: 'STAFF', label: 'Staff' },
-            { id: 'EMPLOYEE', label: 'Employees' },
+            ...(stats.employees > 0 ? [{ id: 'EMPLOYEE', label: 'Employees' }] : []),
+            { id: 'ROLE', label: 'Roles' },
             { id: 'DESIGNATION', label: 'Designations' },
             { id: 'SUBMISSION', label: 'Submissions' },
-            { id: 'INVITE', label: 'Invites' }
+            { id: 'INVITE', label: 'Invites' },
+            { id: 'VACANCY', label: 'Vacancies' }
           ].map(tab => (
             <button
               key={tab.id}
